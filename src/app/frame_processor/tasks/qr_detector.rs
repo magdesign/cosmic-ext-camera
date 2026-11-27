@@ -160,15 +160,16 @@ fn detect_sync(frame: &CameraFrame, max_dimension: u32) -> Vec<QrDetection> {
         "Downscaled for processing"
     );
 
-    // Create grayscale image for rqrr
-    let mut img = rqrr::PreparedImage::prepare_from_greyscale(
-        proc_width as usize,
-        proc_height as usize,
-        |x, y| gray_data[y * proc_width as usize + x],
-    );
-
-    // Detect QR codes
-    let grids = img.detect_grids();
+    // rqrr only counts a pixel as dark when it is well below its local
+    // average. On a glowing code (a phone screen in a dark room) lens flare
+    // and the camera tone curve lift the dark modules above that threshold
+    // and not even the finder patterns are found. Retry once on a darkened
+    // copy; frames that already work pay nothing.
+    let mut grids = scan_gray(&gray_data, proc_width, proc_height);
+    if grids.is_empty() {
+        grids = scan_gray(&darken_gray(&gray_data), proc_width, proc_height);
+        trace!(count = grids.len(), "Retried QR detection on a darkened frame");
+    }
 
     let detection_time = start.elapsed() - conversion_time - downscale_time;
     trace!(
@@ -180,18 +181,15 @@ fn detect_sync(frame: &CameraFrame, max_dimension: u32) -> Vec<QrDetection> {
     // Decode and convert to our format
     let mut detections = Vec::with_capacity(grids.len());
 
-    for grid in grids {
+    for (bounds, decoded) in grids {
         // Decode the QR content
-        let content = match grid.decode() {
-            Ok((_, content)) => content,
+        let content = match decoded {
+            Ok(content) => content,
             Err(e) => {
                 debug!(error = %e, "Failed to decode QR code");
                 continue;
             }
         };
-
-        // Get bounding box from grid bounds
-        let bounds = grid.bounds;
 
         // Find min/max coordinates of the QR code corners (Point uses i32)
         let min_x = bounds.iter().map(|p| p.x).min().unwrap_or(0) as f32;
@@ -321,7 +319,37 @@ fn convert_to_gray(frame: &CameraFrame) -> (Vec<u8>, u32, u32) {
     (gray, frame.width, frame.height)
 }
 
-/// Downscale grayscale image using bilinear interpolation
+/// Find and decode the QR codes in a greyscale image. Returns the corners of
+/// each code (top-left, top-right, bottom-right, bottom-left) with its
+/// decoded content.
+fn scan_gray(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+) -> Vec<([rqrr::Point; 4], Result<String, rqrr::DeQRError>)> {
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(
+        width as usize,
+        height as usize,
+        |x, y| gray[y * width as usize + x],
+    );
+    img.detect_grids()
+        .into_iter()
+        .map(|grid| (grid.bounds, grid.decode().map(|(_, content)| content)))
+        .collect()
+}
+
+/// Darken the mid tones (gamma 2.2) so that dark modules lifted by flare
+/// fall below rqrr's threshold again. Black and white stay where they are.
+fn darken_gray(gray: &[u8]) -> Vec<u8> {
+    let lut: Vec<u8> = (0..=255u32)
+        .map(|v| ((v as f32 / 255.0).powf(2.2) * 255.0).round() as u8)
+        .collect();
+    gray.iter().map(|&v| lut[v as usize]).collect()
+}
+
+/// Downscale a greyscale image by averaging the source area behind each
+/// output pixel. Sampling single points would keep the full resolution
+/// sensor noise, which breaks QR decoding on dim frames.
 fn downscale_gray(
     data: &[u8],
     src_width: u32,
@@ -329,40 +357,25 @@ fn downscale_gray(
     dst_width: u32,
     dst_height: u32,
 ) -> Vec<u8> {
-    let mut result = Vec::with_capacity((dst_width * dst_height) as usize);
+    let (sw, sh) = (src_width as usize, src_height as usize);
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    let mut result = Vec::with_capacity(dw * dh);
 
-    let x_ratio = src_width as f32 / dst_width as f32;
-    let y_ratio = src_height as f32 / dst_height as f32;
-
-    for y in 0..dst_height {
-        for x in 0..dst_width {
-            let src_x = x as f32 * x_ratio;
-            let src_y = y as f32 * y_ratio;
-
-            let x0 = src_x as u32;
-            let y0 = src_y as u32;
-            let x1 = (x0 + 1).min(src_width - 1);
-            let y1 = (y0 + 1).min(src_height - 1);
-
-            let x_frac = src_x - x0 as f32;
-            let y_frac = src_y - y0 as f32;
-
-            let idx00 = (y0 * src_width + x0) as usize;
-            let idx01 = (y0 * src_width + x1) as usize;
-            let idx10 = (y1 * src_width + x0) as usize;
-            let idx11 = (y1 * src_width + x1) as usize;
-
-            let p00 = data.get(idx00).copied().unwrap_or(0) as f32;
-            let p01 = data.get(idx01).copied().unwrap_or(0) as f32;
-            let p10 = data.get(idx10).copied().unwrap_or(0) as f32;
-            let p11 = data.get(idx11).copied().unwrap_or(0) as f32;
-
-            let value = p00 * (1.0 - x_frac) * (1.0 - y_frac)
-                + p01 * x_frac * (1.0 - y_frac)
-                + p10 * (1.0 - x_frac) * y_frac
-                + p11 * x_frac * y_frac;
-
-            result.push(value as u8);
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).clamp(y0 + 1, sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = ((x + 1) * sw / dw).clamp(x0 + 1, sw);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for row in y0..y1 {
+                for &v in data.get(row * sw + x0..row * sw + x1).unwrap_or(&[]) {
+                    sum += v as u32;
+                    count += 1;
+                }
+            }
+            result.push(if count > 0 { (sum / count) as u8 } else { 0 });
         }
     }
 
@@ -639,7 +652,7 @@ mod tests {
         let result = downscale_gray(&data, 4, 2, 2, 1);
         assert_eq!(result.len(), 2);
 
-        // First pixel samples around (0,0), second around (2,0)
+        // Each output pixel averages its half of the gradient
         assert!(result[0] < 100); // Near start of gradient
         assert!(result[1] > 150); // Near end of gradient
     }
