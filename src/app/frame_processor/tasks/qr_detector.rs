@@ -115,6 +115,20 @@ fn detect_sync(frame: &CameraFrame, max_dimension: u32) -> Vec<QrDetection> {
     // Convert frame to grayscale (handles all pixel formats)
     let (gray_data, width, height) = convert_to_gray(frame);
 
+    // A frame whose data does not match its declared geometry (for example
+    // a pixel format mapped with the wrong bytes per pixel) must not be
+    // indexed past its end: release builds abort on panic.
+    if gray_data.len() < width as usize * height as usize {
+        warn!(
+            len = gray_data.len(),
+            width,
+            height,
+            format = ?frame.format,
+            "Grayscale data shorter than the frame size, skipping QR detection"
+        );
+        return Vec::new();
+    }
+
     let conversion_time = start.elapsed();
     trace!(
         width,

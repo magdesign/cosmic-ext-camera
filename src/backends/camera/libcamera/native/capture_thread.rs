@@ -10,7 +10,9 @@ use super::diagnostics::{
     CAPTURE_ACTIVE, CAPTURE_RELEASED, DIAGNOSTICS, DiagnosticParams, MJPEG_DECODE_TIME_US,
     PREVIEW_FRAME_COUNT, STILL_FRAME_COUNT, StreamDiag, publish_diagnostics,
 };
-use super::pixel_formats::{map_pixel_format, pixel_format_name};
+use super::pixel_formats::{
+    MonoLayout, map_pixel_format, mono_layout, pixel_format_name, unpack_mono_to_gray8,
+};
 use super::scaler_crop::NativeScalerCrop;
 use crate::backends::camera::preview_metrics::PreviewMetrics;
 use crate::backends::camera::still_capture::{StillCapture, StillTicket};
@@ -635,6 +637,8 @@ struct StreamFormats {
     vf_pixel_format: PixelFormat,
     vf_format_name: String,
     vf_is_mjpeg: bool,
+    /// Deep monochrome viewfinder (IR sensors) unpacked to Gray8
+    vf_mono: Option<MonoLayout>,
     raw_size: libcamera::geometry::Size,
     raw_stride: u32,
     raw_format_name: String,
@@ -943,9 +947,15 @@ fn read_stream_formats(
         .get(0)
         .map(|c| c.get_pixel_format().fourcc() == u32::from_le_bytes(*b"MJPG"))
         .unwrap_or(false);
+    let vf_mono = config.get(0).and_then(|c| mono_layout(c.get_pixel_format()));
     let vf_pixel_format = if vf_is_mjpeg {
         info!("Viewfinder using MJPEG — will decode to native YUV via turbojpeg");
         PixelFormat::I420
+    } else if let Some(layout) = vf_mono {
+        // libcamera passes monochrome sensors (e.g. IR cameras) through
+        // without processing; unpack them to 8 bit grey.
+        info!(format = %vf_format_name, ?layout, "Viewfinder is deep monochrome, unpacking to GRAY8");
+        PixelFormat::Gray8
     } else {
         vf_mapped.unwrap_or_else(|| {
             // Falling back to ABGR for an unmapped format mislabels the
@@ -982,6 +992,7 @@ fn read_stream_formats(
         vf_pixel_format,
         vf_format_name,
         vf_is_mjpeg,
+        vf_mono,
         raw_size,
         raw_stride,
         raw_format_name,
@@ -1244,9 +1255,48 @@ fn run_capture_loop(
                         debug!(frame = frame_num, "MJPEG decode queue full, dropping frame");
                     }
                 } else {
-                    let data = captured_data;
+                    let mut data = captured_data;
+                    let mut mono_stride = None;
 
-                    let stride = if formats.vf_stride > 0 {
+                    if let Some(layout) = formats.vf_mono {
+                        let width = formats.vf_size.width as usize;
+                        match unpack_mono_to_gray8(
+                            data.as_ref(),
+                            width,
+                            formats.vf_size.height as usize,
+                            formats.vf_stride as usize,
+                            layout,
+                        ) {
+                            Some(gray) => {
+                                data = FrameData::from_owned_vec(gray);
+                                mono_stride = Some(width as u32);
+                            }
+                            None => {
+                                if frame_num.is_multiple_of(LOG_EVERY_N_FRAMES) {
+                                    warn!(
+                                        bytes = data.as_ref().len(),
+                                        stride = formats.vf_stride,
+                                        "Monochrome frame too short to unpack, dropping"
+                                    );
+                                }
+                                params.preview_metrics.record_drops(1);
+                                req.reuse(ReuseFlag::REUSE_BUFFERS);
+                                requeue_request(
+                                    active_cam,
+                                    req,
+                                    &params.stop_flag,
+                                    &params.zoom,
+                                    &params.focus,
+                                    scaler_crop,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    let stride = if let Some(stride) = mono_stride {
+                        stride
+                    } else if formats.vf_stride > 0 {
                         formats.vf_stride
                     } else {
                         compute_stride(
