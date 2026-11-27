@@ -493,6 +493,7 @@ impl cosmic::Application for AppModel {
             current_frame_rotation: crate::backends::camera::types::SensorRotation::None,
             display_orientation: crate::backends::display_orientation::DisplayOrientation::default(
             ),
+            device_orientation: None,
             window_controls: window_controls::WindowControls::default(),
             blur_frame_rotation: crate::backends::camera::types::SensorRotation::None,
             blur_frame_mirror: false,
@@ -1727,6 +1728,25 @@ impl cosmic::Application for AppModel {
             }),
         );
 
+        // Device-orientation subscription: follows the accelerometer through
+        // iio-sensor-proxy so photos are saved upright even when the screen
+        // rotation does not follow the device.
+        let device_orientation_sub = subscription_with_id(
+            "device_orientation",
+            cosmic::iced::stream::channel(8, async move |mut output| {
+                let mut rx = crate::backends::device_orientation::start();
+                while let Some(orientation) = rx.recv().await {
+                    if output
+                        .send(Message::DeviceOrientationChanged(orientation))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }),
+        );
+
         // Translate Wayland keyboard-focus transitions for the camera
         // window into `WindowFocusChanged` messages; the update handler
         // forwards them into the volume_keys backend so we only grab the
@@ -1779,6 +1799,7 @@ impl cosmic::Application for AppModel {
             volume_keys_sub,
             window_focus_sub,
             display_orientation_sub,
+            device_orientation_sub,
         ])
     }
 

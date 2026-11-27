@@ -38,6 +38,7 @@ impl AppModel {
                 | Message::VideoPreviewPlaybackStopped
                 | Message::VideoFileProgress(..)
                 | Message::DisplayOrientationChanged(_)
+                | Message::DeviceOrientationChanged(_)
                 | Message::WindowControlsChanged(_)
                 | Message::PortalColorSchemeChanged(_)
                 | Message::CosmicThemeChanged
@@ -292,6 +293,10 @@ impl AppModel {
             Message::WindowFocusChanged(focused) => {
                 info!(focused, "WindowFocusChanged");
                 crate::backends::volume_keys::set_focused(focused && !self.pending_close);
+                Task::none()
+            }
+            Message::DeviceOrientationChanged(orientation) => {
+                self.device_orientation = orientation;
                 Task::none()
             }
             Message::DisplayOrientationChanged(orientation) => {

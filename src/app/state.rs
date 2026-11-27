@@ -697,6 +697,10 @@ pub struct AppModel {
     /// mounting rotation at render time so the preview stays upright
     /// when the phone is rotated between portrait and landscape.
     pub display_orientation: crate::backends::display_orientation::DisplayOrientation,
+    /// Physical device orientation from the accelerometer (iio-sensor-proxy),
+    /// as the screen rotation that would show the scene upright. `None` when
+    /// unknown; photos then follow `display_orientation`.
+    pub device_orientation: Option<crate::backends::display_orientation::DisplayOrientation>,
     /// Window buttons requested by the desktop settings portal.
     pub window_controls: super::window_controls::WindowControls,
     /// Rotation of the camera that produced the blur frame
@@ -1661,6 +1665,9 @@ pub enum Message {
     /// composed with the sensor mounting rotation at preview time so
     /// the preview reorients with the screen.
     DisplayOrientationChanged(crate::backends::display_orientation::DisplayOrientation),
+    /// The accelerometer reported a new device orientation (`None` when it
+    /// is unknown or unavailable). Used for the rotation of saved media.
+    DeviceOrientationChanged(Option<crate::backends::display_orientation::DisplayOrientation>),
     /// Desktop requested a new set of visible title-bar buttons.
     WindowControlsChanged(super::window_controls::WindowControls),
     /// Window control: close

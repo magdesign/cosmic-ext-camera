@@ -45,9 +45,16 @@ impl AppModel {
 
     /// Rotation baked into media so it remains upright in the physical device
     /// orientation in which capture started.
+    ///
+    /// The accelerometer orientation is used when it is known; the screen
+    /// rotation does not follow the device on every system (for example
+    /// with rotation locked). Otherwise the display orientation is used.
     pub(crate) fn capture_media_rotation(&self) -> crate::backends::camera::types::SensorRotation {
         let sensor_rotation = self.current_camera_rotation();
-        let display_degrees = self.display_orientation.degrees() as i32;
+        let display_degrees = self
+            .device_orientation
+            .unwrap_or(self.display_orientation)
+            .degrees() as i32;
         let is_back = self
             .available_cameras
             .get(self.current_camera_index)
@@ -411,6 +418,20 @@ mod orientation_tests {
 
         let back = landscape_model(SensorRotation::Rotate270, "back");
         assert_eq!(back.capture_media_rotation(), SensorRotation::None);
+    }
+
+    #[test]
+    fn device_orientation_overrides_display_for_saved_media() {
+        // Screen left in portrait, phone held in landscape: the saved photo
+        // follows the accelerometer, the preview keeps following the screen.
+        let mut back = landscape_model(SensorRotation::Rotate270, "back");
+        back.display_orientation = DisplayOrientation::Rotate0;
+        back.device_orientation = Some(DisplayOrientation::Rotate270);
+        assert_eq!(back.capture_media_rotation(), SensorRotation::None);
+        assert_eq!(back.preview_rotation(), SensorRotation::Rotate270);
+
+        back.device_orientation = None;
+        assert_eq!(back.capture_media_rotation(), SensorRotation::Rotate270);
     }
 
     #[test]

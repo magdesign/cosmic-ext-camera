@@ -38,6 +38,7 @@
 
 pub mod audio;
 pub mod camera;
+pub mod device_orientation;
 pub mod display_orientation;
 pub mod haptic;
 pub mod virtual_camera;
