@@ -638,6 +638,7 @@ pub fn create_pipeline(
         &device.path,
         format,
         false,
+        true,
         PipelineSharedState {
             zoom: Default::default(),
             frame_sender: sender,
@@ -733,6 +734,7 @@ mod tests {
             &device.path,
             format,
             device.supports_multistream,
+            true,
             super::PipelineSharedState {
                 zoom: Default::default(),
                 frame_sender: sender,

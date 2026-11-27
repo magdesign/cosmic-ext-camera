@@ -457,6 +457,19 @@ impl AppModel {
         Task::none()
     }
 
+    pub(crate) fn handle_toggle_raw_photo_development(&mut self) -> Task<cosmic::Action<Message>> {
+        self.config.raw_photo_development = !self.config.raw_photo_development;
+        info!(
+            raw_photo_development = self.config.raw_photo_development,
+            "Toggled RAW photo development"
+        );
+
+        // The stream layout is part of the camera subscription id, so the
+        // pipeline restarts with or without the RAW stream.
+        self.persist_config_async();
+        Task::none()
+    }
+
     pub(crate) fn handle_toggle_save_burst_raw(&mut self) -> Task<cosmic::Action<Message>> {
         self.config.save_burst_raw = !self.config.save_burst_raw;
         info!(

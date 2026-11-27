@@ -416,6 +416,14 @@ impl AppModel {
                 photo_section.add(widget::settings::item::item_row(vec![label.into(), toggle]));
         }
 
+        photo_section = photo_section.add(
+            widget::settings::item::builder(fl!("settings-raw-development"))
+                .description(fl!("settings-raw-development-description"))
+                .toggler(self.config.raw_photo_development, |_| {
+                    Message::ToggleRawPhotoDevelopment
+                }),
+        );
+
         photo_section = photo_section
             .add(
                 widget::settings::item::builder(fl!("settings-demosaicing"))

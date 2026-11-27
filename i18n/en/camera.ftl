@@ -423,6 +423,11 @@ settings-photo-format = Output format
 # translated.
 settings-photo-format-description = File format for saved photos. JPEG and AVIF are lossy, PNG is lossless, DNG preserves raw data for editing.
 # Dropdown label for the HDR+ frame count. HDR+ is a product name, keep it.
+# Toggle in the photo settings: develop photos in the app from the sensor RAW
+# data instead of using the processed output of the camera.
+settings-raw-development = Develop photos from RAW
+# Description under the toggle above.
+settings-raw-development-description = Process photos in the app from the sensor's RAW data instead of the camera's image processor. The camera's processing includes lens shading correction and its calibration. DNG photos always use RAW.
 settings-hdr-plus = HDR+ (experimental)
 # Description under the HDR+ dropdown.
 settings-hdr-plus-description = Multi-frame capture for improved low-light photos and dynamic range. Auto selects frame count based on scene brightness.

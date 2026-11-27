@@ -15,6 +15,7 @@ impl CapturePipeline {
         path: &str,
         format: &CameraFormat,
         multistream: bool,
+        raw_stream: bool,
         shared: PipelineSharedState,
     ) -> BackendResult<Self> {
         // Shared GUI still storage survives subscription replacement. Clear it
@@ -34,7 +35,8 @@ impl CapturePipeline {
                 target = path,
                 "Starting camera capture"
             );
-            NativeLibcameraPipeline::new(path, format, multistream, shared).map(Self::Native)
+            NativeLibcameraPipeline::new(path, format, multistream, raw_stream, shared)
+                .map(Self::Native)
         }
     }
     pub(crate) fn preview_metrics(&self) -> std::sync::Arc<super::preview_metrics::PreviewMetrics> {
@@ -85,6 +87,7 @@ mod tests {
                     hardware_accelerated: false
                 },
                 false,
+                true,
                 shared
             )
             .is_err()

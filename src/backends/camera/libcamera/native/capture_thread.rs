@@ -33,6 +33,8 @@ pub(crate) struct CaptureThreadParams {
     pub(crate) preview_width: u32,
     pub(crate) preview_height: u32,
     pub(crate) limit_preview: bool,
+    /// Try a separate RAW stream next to the processed one
+    pub(crate) raw_stream: bool,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) still_capture: Arc<StillCapture>,
     pub(crate) preview_frame_count: Arc<AtomicU64>,
@@ -892,7 +894,7 @@ fn configure_streams(
     active_cam: &mut libcamera::camera::ActiveCamera<'_>,
     params: &CaptureThreadParams,
 ) -> Result<(libcamera::camera::CameraConfiguration, bool), BackendError> {
-    super::super::stream_negotiation::negotiate(|dual| {
+    super::super::stream_negotiation::negotiate(params.raw_stream, |dual| {
         let size = super::super::stream_negotiation::preview_size(
             params.preview_width,
             params.preview_height,
@@ -2017,6 +2019,7 @@ mod tests {
             preview_width: 2,
             preview_height: 1,
             limit_preview: false,
+            raw_stream: true,
             stop_flag: Arc::new(AtomicBool::new(false)),
             still_capture: Default::default(),
             preview_frame_count: Arc::new(super::AtomicU64::new(0)),

@@ -1018,6 +1018,13 @@ impl cosmic::Application for AppModel {
         // Restart counter forces subscription to restart (e.g., after HDR+ processing)
         let restart_counter = self.camera_stream_restart_counter;
 
+        // Request a separate RAW stream only when photos are developed in the
+        // app (or saved as DNG). Otherwise photos come from the processed
+        // stream of the camera ISP, which applies its calibration (lens
+        // shading, colour, black level) that the RAW path does not have.
+        let raw_stream = self.config.raw_photo_development
+            || self.config.photo_output_format == crate::config::PhotoOutputFormat::Dng;
+
         // Get the shared recording sender Arc so the capture thread can forward
         // frames directly to the appsrc recording pipeline (libcamera only).
         let recording_sender = self.recording_bridge.as_ref().map(|s| s.recording_sender());
@@ -1039,6 +1046,7 @@ impl cosmic::Application for AppModel {
                     // This allows preview to continue during recording
                     cameras_initialized,
                     restart_counter, // Forces restart (HDR+ processing, mode switch with role change)
+                    raw_stream,      // Stream layout changes need a new pipeline
                 ),
                 cosmic::iced::stream::channel(100, async move |mut output| {
                     info!(camera_index, "Camera subscription started");
@@ -1160,6 +1168,7 @@ impl cosmic::Application for AppModel {
                                     camera_name,
                                     &format,
                                     true,
+                                    raw_stream,
                                     crate::backends::camera::libcamera::PipelineSharedState {
                                         frame_sender: sender,
                                         still_capture: Arc::clone(&still_capture),

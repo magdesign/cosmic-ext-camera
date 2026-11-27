@@ -1214,7 +1214,7 @@ mod tests {
             let (shared, receiver) = shared_state();
             let still = shared.still_capture.clone();
             let pipeline =
-                super::super::pipeline::CapturePipeline::new(&device.path, format, false, shared)
+                super::super::pipeline::CapturePipeline::new(&device.path, format, false, true, shared)
                     .unwrap();
             (pipeline, still, receiver)
         };
@@ -1324,7 +1324,7 @@ mod tests {
         let (tx, mut recording) = tokio::sync::mpsc::channel(1);
         *shared.recording_sender.lock().unwrap() = Some(tx);
         let pipeline =
-            super::super::pipeline::CapturePipeline::new(&node.device.path, format, false, shared)
+            super::super::pipeline::CapturePipeline::new(&node.device.path, format, false, true, shared)
                 .unwrap();
         assert!(
             old_request.take().is_none(),
@@ -1383,7 +1383,7 @@ mod tests {
         );
         let (shared, _receiver) = shared_state();
         let pipeline =
-            super::super::pipeline::CapturePipeline::new(&node.device.path, format, false, shared)
+            super::super::pipeline::CapturePipeline::new(&node.device.path, format, false, true, shared)
                 .expect("camera released for restart");
         drop(pipeline);
         println!(

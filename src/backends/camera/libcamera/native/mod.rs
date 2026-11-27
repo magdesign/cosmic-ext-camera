@@ -84,17 +84,21 @@ impl NativeLibcameraPipeline {
     /// * `camera_id` - libcamera camera ID (from enumeration)
     /// * `preview_format` - Requested capture resolution, retained on single-stream fallback
     /// * `limit_preview` - Cap a dual-stream viewfinder at 1080p (GUI only)
+    /// * `raw_stream` - Try a separate RAW stream; when false only the
+    ///   processed (ISP) stream is configured
     /// * `shared` - Shared communication handles (frame sender, still capture, recording)
     pub(crate) fn new(
         camera_id: &str,
         preview_format: &CameraFormat,
         limit_preview: bool,
+        raw_stream: bool,
         shared: PipelineSharedState,
     ) -> BackendResult<Self> {
         info!(
             camera = camera_id,
             preview = %preview_format,
             limit_preview,
+            raw_stream,
             "Creating native libcamera pipeline"
         );
 
@@ -116,6 +120,7 @@ impl NativeLibcameraPipeline {
             preview_width: preview_format.width,
             preview_height: preview_format.height,
             limit_preview,
+            raw_stream,
             stop_flag: Arc::clone(&stop_flag),
             still_capture: Arc::clone(&shared.still_capture),
             preview_frame_count: Arc::clone(&preview_frame_count),

@@ -1791,6 +1791,8 @@ pub enum Message {
     SelectAudioEncoder(usize),
     /// Toggle saving raw burst frames as DNG (debugging feature)
     ToggleSaveBurstRaw,
+    /// Toggle developing photos from the RAW stream instead of the ISP output
+    ToggleRawPhotoDevelopment,
     /// Select composition guide overlay by dropdown index
     SelectCompositionGuide(usize),
     /// Reset all settings to defaults

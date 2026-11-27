@@ -474,6 +474,11 @@ pub struct Config {
     pub motion_photo: bool,
     /// Save raw burst frames as DNG files (for debugging burst mode pipeline)
     pub save_burst_raw: bool,
+    /// Develop photos in the app from a separate RAW stream instead of using
+    /// the processed stream of the camera's ISP (libcamera). DNG output
+    /// always uses the RAW stream.
+    #[serde(default)]
+    pub raw_photo_development: bool,
     /// Burst mode setting (Off, Auto, or fixed frame count)
     pub burst_mode_setting: BurstModeSetting,
     /// Record audio with video
@@ -524,6 +529,7 @@ impl Default for Config {
             demosaic_method: crate::shaders::DemosaicMethod::default(),
             motion_photo: false,
             save_burst_raw: false,  // Disabled by default (debugging feature)
+            raw_photo_development: false, // Use the camera ISP output
             burst_mode_setting: BurstModeSetting::default(), // Default to Auto
             record_audio: true,     // Enable audio recording by default
             audio_encoder: AudioEncoder::default(), // Default to Opus

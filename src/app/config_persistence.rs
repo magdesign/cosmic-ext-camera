@@ -31,6 +31,7 @@ macro_rules! preference_fields {
             demosaic_method,
             motion_photo,
             save_burst_raw,
+            raw_photo_development,
             burst_mode_setting,
             record_audio,
             audio_encoder,

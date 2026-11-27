@@ -16,9 +16,15 @@ fn native_orientation(rotation: Option<i32>) -> Orientation {
 
 /// Negotiate stream configuration only. Acquisition, allocation and start errors
 /// belong to the caller and must not trigger a second initialization attempt.
+///
+/// With `try_dual` false only the processed (viewfinder) stream is configured.
 pub(super) fn negotiate<T>(
+    try_dual: bool,
     mut attempt: impl FnMut(bool) -> Result<T, String>,
 ) -> Result<(T, bool), String> {
+    if !try_dual {
+        return attempt(false).map(|config| (config, false));
+    }
     match attempt(true) {
         Ok(config) => Ok((config, true)),
         Err(dual_error) => {
@@ -146,7 +152,7 @@ mod tests {
     #[test]
     fn accepts_dual_stream_without_retry() {
         let mut attempts = Vec::new();
-        let result = negotiate(|dual| {
+        let result = negotiate(true, |dual| {
             attempts.push(dual);
             Ok(42)
         });
@@ -155,9 +161,20 @@ mod tests {
     }
 
     #[test]
+    fn processed_only_never_tries_raw_stream() {
+        let mut attempts = Vec::new();
+        let result = negotiate(false, |dual| {
+            attempts.push(dual);
+            Ok(42)
+        });
+        assert_eq!(result, Ok((42, false)));
+        assert_eq!(attempts, [false]);
+    }
+
+    #[test]
     fn rejected_dual_stream_falls_back_once() {
         let mut attempts = Vec::new();
-        let result = negotiate(|dual| {
+        let result = negotiate(true, |dual| {
             attempts.push(dual);
             if dual {
                 Err("unsupported raw stream".into())
@@ -172,7 +189,7 @@ mod tests {
     #[test]
     fn preserves_both_errors_when_no_configuration_works() {
         let mut attempts = Vec::new();
-        let result = negotiate::<()>(|dual| {
+        let result = negotiate::<()>(true, |dual| {
             attempts.push(dual);
             Err(if dual {
                 "unsupported raw stream"
