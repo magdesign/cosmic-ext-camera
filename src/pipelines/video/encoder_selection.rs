@@ -15,7 +15,6 @@ use crate::media::encoders::{
 use gstreamer as gst;
 
 const OPENH264_MAX_PIXELS: u32 = 9_437_184;
-const V4L2_MACROBLOCK_ALIGNMENT: u32 = 16;
 
 /// Raw-video layout accepted by a selected encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,12 +56,12 @@ fn compatible_output_dimensions(width: u32, height: u32, encoder_name: &str) -> 
         return (width, height);
     }
 
-    let align_up = |value: u32| {
-        (value.saturating_add(V4L2_MACROBLOCK_ALIGNMENT - 1) / V4L2_MACROBLOCK_ALIGNMENT
-            * V4L2_MACROBLOCK_ALIGNMENT)
-            .max(V4L2_MACROBLOCK_ALIGNMENT)
-    };
-    (align_up(width), align_up(height))
+    // Stateful V4L2 encoders take the visible size: the driver pads the
+    // frame to whole macroblocks itself, and GStreamer sets the visible size
+    // as the crop rectangle, which the encoder writes into the stream header.
+    // Scaling to a macroblock multiple here would stretch the picture and
+    // store it as e.g. 1920x1088. Only keep the 4:2:0 chroma sizes whole.
+    ((width & !1).max(2), (height & !1).max(2))
 }
 
 /// Resolve dimensions and raw format constraints shared by recording and timelapse.
@@ -244,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn v4l2_input_preparation_aligns_dimensions_and_negotiates_format() {
+    fn v4l2_input_preparation_keeps_visible_dimensions_and_negotiates_format() {
         gstreamer::init().unwrap();
         let caps = gstreamer::Caps::from_str(
             "video/x-raw,format=NV12,width=[ 16, 4096 ],height=[ 16, 4096 ]",
@@ -257,7 +256,7 @@ mod tests {
 
         let input = prepare_video_encoder_input(&encoder, "v4l2h265enc", 1436, 1080, 30).unwrap();
 
-        assert_eq!((input.width, input.height), (1440, 1088));
+        assert_eq!((input.width, input.height), (1436, 1080));
         assert_eq!(input.format.as_deref(), Some("NV12"));
     }
 }

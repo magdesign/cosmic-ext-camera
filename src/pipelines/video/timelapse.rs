@@ -989,7 +989,7 @@ mod tests {
         appsrc.link(&videoconvert).unwrap();
         link_converter_to_encoder(&videoconvert, &chain, &encoder).unwrap();
 
-        assert_eq!((input.width, input.height), (1440, 1088));
+        assert_eq!((input.width, input.height), (1436, 1080));
         assert_eq!(input.format.as_deref(), Some("NV12"));
         assert!(videoconvert.static_pad("src").unwrap().is_linked());
         assert!(chain.videoscale.static_pad("src").unwrap().is_linked());
