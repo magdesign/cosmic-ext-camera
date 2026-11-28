@@ -89,8 +89,15 @@ pub fn is_raw_format(pixel_format: &str) -> bool {
     Codec::from_fourcc(pixel_format).is_raw()
 }
 
+/// Largest frame the first-time video format may have: 4K UHD. Hardware
+/// encoders stop around there; the SDM845 Venus encoder, for example, takes at
+/// most 36864 macroblocks (4096x2304) per frame although it advertises sizes
+/// up to 4096x4096, and fails on the 4032x3024 a 12 MP sensor offers.
+const MAX_FIRST_TIME_VIDEO_PIXELS: u64 = 3840 * 2160;
+
 /// Select format for first-time video mode usage
-/// Selects highest resolution with at least 25 fps, preferring highest framerate up to 60 fps
+/// Selects highest resolution up to 4K UHD with at least 25 fps, preferring
+/// highest framerate up to 60 fps
 /// Equal-resolution/framerate ties use Photo's codec preference and backend order.
 pub fn select_first_time_video_format(formats: &[CameraFormat]) -> Option<CameraFormat> {
     let mut video_formats: Vec<_> = formats
@@ -101,6 +108,14 @@ pub fn select_first_time_video_format(formats: &[CameraFormat]) -> Option<Camera
     if video_formats.is_empty() {
         // No formats with >= 25 fps, fall back to any format
         return formats.first().cloned();
+    }
+
+    let pixels = |f: &CameraFormat| u64::from(f.width) * u64::from(f.height);
+    if video_formats
+        .iter()
+        .any(|f| pixels(f) <= MAX_FIRST_TIME_VIDEO_PIXELS)
+    {
+        video_formats.retain(|f| pixels(f) <= MAX_FIRST_TIME_VIDEO_PIXELS);
     }
 
     // Preserve backend order when equal pixel counts have different dimensions,
@@ -285,6 +300,23 @@ mod tests {
     #[test]
     fn video_defaults_preserve_fallback_without_recording_framerates() {
         assert!(select_first_time_video_format(&[]).is_none());
+    }
+
+    #[test]
+    fn first_time_video_format_stays_within_4k_uhd() {
+        let formats = vec![
+            create_test_format(4024, 3024, "ABGR8888", false),
+            create_test_format(3840, 2400, "ABGR8888", false),
+            create_test_format(3840, 2160, "ABGR8888", false),
+            create_test_format(1920, 1080, "ABGR8888", false),
+        ];
+        let selected = select_first_time_video_format(&formats).unwrap();
+        assert_eq!((selected.width, selected.height), (3840, 2160));
+
+        // A camera that only offers larger frames still gets one.
+        let large = vec![create_test_format(4024, 3024, "ABGR8888", false)];
+        let selected = select_first_time_video_format(&large).unwrap();
+        assert_eq!((selected.width, selected.height), (4024, 3024));
         let formats = vec![
             CameraFormat {
                 framerate: None,
