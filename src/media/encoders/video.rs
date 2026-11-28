@@ -432,6 +432,13 @@ pub fn enumerate_video_encoders() -> Vec<EncoderInfo> {
         }
     }
 
+    // Offer only the device's own encoders when it has any: software
+    // encoders cannot keep up with camera frame rates on such hardware (a
+    // phone) and only fail their probes.
+    if available_encoders.iter().any(|e| e.is_hardware) {
+        available_encoders.retain(|e| e.is_hardware);
+    }
+
     // Sort by priority (lower number = higher priority)
     available_encoders.sort_by_key(|e| e.priority);
 

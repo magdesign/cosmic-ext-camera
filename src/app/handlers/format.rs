@@ -309,6 +309,10 @@ impl AppModel {
             .iter()
             .enumerate()
             .filter(|(_, fmt)| fmt.width == width)
+            .filter(|(_, fmt)| {
+                self.mode != CameraMode::Video
+                    || crate::app::format_picker::preferences::fits_video_limit(fmt)
+            })
             .collect();
 
         if !matching_formats.is_empty() {
@@ -350,7 +354,12 @@ impl AppModel {
         &mut self,
         index: usize,
     ) -> Task<cosmic::Action<Message>> {
-        if index < self.available_formats.len() {
+        if index < self.available_formats.len()
+            && (self.mode != CameraMode::Video
+                || crate::app::format_picker::preferences::fits_video_limit(
+                    &self.available_formats[index],
+                ))
+        {
             self.active_format = self.available_formats.get(index).cloned();
             self.format_picker_visible = false;
 

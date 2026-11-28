@@ -89,14 +89,25 @@ pub fn is_raw_format(pixel_format: &str) -> bool {
     Codec::from_fourcc(pixel_format).is_raw()
 }
 
-/// Largest frame the first-time video format may have: 4K UHD. Hardware
-/// encoders stop around there; the SDM845 Venus encoder, for example, takes at
-/// most 36864 macroblocks (4096x2304) per frame although it advertises sizes
-/// up to 4096x4096, and fails on the 4032x3024 a 12 MP sensor offers.
-const MAX_FIRST_TIME_VIDEO_PIXELS: u64 = 3840 * 2160;
+/// Largest video frame: 1920x1080 (either orientation). The software ISP and
+/// the preview cannot keep up beyond 1080p, and hardware encoders give up
+/// above it on some devices: the SDM845 Venus encoder hangs at 3840x2160 and
+/// fails on the 4032x3024 frames a 12 MP sensor offers.
+pub const MAX_VIDEO_WIDTH: u32 = 1920;
+pub const MAX_VIDEO_HEIGHT: u32 = 1080;
+
+/// Whether a format is small enough to record video at.
+pub fn fits_video_limit(format: &CameraFormat) -> bool {
+    let (long, short) = if format.width >= format.height {
+        (format.width, format.height)
+    } else {
+        (format.height, format.width)
+    };
+    long <= MAX_VIDEO_WIDTH && short <= MAX_VIDEO_HEIGHT
+}
 
 /// Select format for first-time video mode usage
-/// Selects highest resolution up to 4K UHD with at least 25 fps, preferring
+/// Selects highest resolution up to 1920x1080 with at least 25 fps, preferring
 /// highest framerate up to 60 fps
 /// Equal-resolution/framerate ties use Photo's codec preference and backend order.
 pub fn select_first_time_video_format(formats: &[CameraFormat]) -> Option<CameraFormat> {
@@ -114,12 +125,9 @@ pub fn select_first_time_video_format(formats: &[CameraFormat]) -> Option<Camera
         }
     }
 
-    let pixels = |f: &CameraFormat| u64::from(f.width) * u64::from(f.height);
-    if video_formats
-        .iter()
-        .any(|f| pixels(f) <= MAX_FIRST_TIME_VIDEO_PIXELS)
-    {
-        video_formats.retain(|f| pixels(f) <= MAX_FIRST_TIME_VIDEO_PIXELS);
+    video_formats.retain(|f| fits_video_limit(f));
+    if video_formats.is_empty() {
+        return None;
     }
 
     // Preserve backend order when equal pixel counts have different dimensions,
@@ -307,46 +315,29 @@ mod tests {
     }
 
     #[test]
-    fn first_time_video_format_caps_formats_without_framerates() {
-        let formats: Vec<_> = [(4024, 3024), (3840, 2400), (3840, 2160), (1920, 1080)]
+    fn first_time_video_format_stays_within_1080p() {
+        let formats: Vec<_> = [(4024, 3024), (3840, 2160), (1920, 1080), (1280, 720)]
             .into_iter()
-            .map(|(w, h)| CameraFormat {
-                framerate: None,
-                ..create_test_format(w, h, "ABGR8888", true)
-            })
+            .map(|(w, h)| create_test_format(w, h, "ABGR8888", true))
             .collect();
         assert_eq!(
             select_first_time_video_format(&formats),
             Some(formats[2].clone())
         );
-    }
-
-    #[test]
-    fn first_time_video_format_stays_within_4k_uhd() {
-        let formats = vec![
-            create_test_format(4024, 3024, "ABGR8888", false),
-            create_test_format(3840, 2400, "ABGR8888", false),
-            create_test_format(3840, 2160, "ABGR8888", false),
-            create_test_format(1920, 1080, "ABGR8888", false),
-        ];
-        let selected = select_first_time_video_format(&formats).unwrap();
-        assert_eq!((selected.width, selected.height), (3840, 2160));
-
-        // A camera that only offers larger frames still gets one.
-        let large = vec![create_test_format(4024, 3024, "ABGR8888", false)];
-        let selected = select_first_time_video_format(&large).unwrap();
-        assert_eq!((selected.width, selected.height), (4024, 3024));
-        let formats = vec![
-            CameraFormat {
+        let unknown_fps: Vec<_> = formats
+            .iter()
+            .map(|f| CameraFormat {
                 framerate: None,
-                ..create_test_format(640, 480, "NV12", false)
-            },
-            create_test_format_with_fps(1600, 1200, "NV12", false, 15),
-        ];
+                ..f.clone()
+            })
+            .collect();
         assert_eq!(
-            select_first_time_video_format(&formats),
-            Some(formats[0].clone())
+            select_first_time_video_format(&unknown_fps),
+            Some(unknown_fps[2].clone())
         );
+        assert!(fits_video_limit(&create_test_format(1080, 1920, "NV12", false)));
+        assert!(!fits_video_limit(&create_test_format(2560, 1440, "NV12", false)));
+        assert!(select_first_time_video_format(&formats[..2]).is_none());
     }
 
     #[test]

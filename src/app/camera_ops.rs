@@ -176,6 +176,7 @@ impl AppModel {
         // Note: We don't use find_current_format_if_valid() here to avoid
         // cross-contamination between photo and video mode settings
         self.restore_format_from_settings(camera_path, "Video", &self.config.video_settings)
+            .filter(format_selection::fits_video_limit)
             .or_else(|| {
                 info!("First-time video mode: selecting highest resolution with >= 25 fps, prefer up to 60 fps");
                 format_selection::select_first_time_video_format(&self.available_formats)

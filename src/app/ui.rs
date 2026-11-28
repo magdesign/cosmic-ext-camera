@@ -4,7 +4,7 @@
 //!
 //! This module contains shared UI utilities that are used by multiple view modules.
 
-use crate::app::state::AppModel;
+use crate::app::state::{AppModel, CameraMode};
 use crate::backends::camera::types::CameraFormat;
 use crate::constants;
 use std::collections::HashMap;
@@ -29,7 +29,11 @@ impl AppModel {
         // Group formats by their label (SD, HD, 4K, etc.) and pick the highest resolution for each
         let mut label_to_best_format: HashMap<&'static str, BestFormatEntry<'_>> = HashMap::new();
 
+        let video = self.mode == CameraMode::Video;
         for (idx, fmt) in self.available_formats.iter().enumerate() {
+            if video && !crate::app::format_picker::preferences::fits_video_limit(fmt) {
+                continue;
+            }
             if let Some(label) = constants::get_resolution_label(fmt.width) {
                 let resolution_score = fmt.width * fmt.height;
 
