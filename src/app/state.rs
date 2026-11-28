@@ -830,6 +830,9 @@ pub struct AppModel {
     /// (`handle_recording_stopped` / `handle_timelapse_assembly_complete`)
     /// check this flag and exit the process once the file is finalized.
     pub pending_close: bool,
+    /// Open the gallery once the camera is closed: set by the gallery button,
+    /// which closes the app first (see `handle_open_gallery`).
+    pub open_gallery_on_exit: bool,
     /// Latest gallery thumbnail (cached)
     pub gallery_thumbnail: Option<crate::storage::GalleryThumbnailData>,
     /// Currently selected resolution in the picker (width for grouping)
