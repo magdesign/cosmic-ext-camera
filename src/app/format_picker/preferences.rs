@@ -106,8 +106,12 @@ pub fn select_first_time_video_format(formats: &[CameraFormat]) -> Option<Camera
         .collect();
 
     if video_formats.is_empty() {
-        // No formats with >= 25 fps, fall back to any format
-        return formats.first().cloned();
+        // No formats with >= 25 fps (or framerates unknown, as in formats cached
+        // before video mode), consider all of them, still within the size cap
+        video_formats = formats.iter().collect();
+        if video_formats.is_empty() {
+            return None;
+        }
     }
 
     let pixels = |f: &CameraFormat| u64::from(f.width) * u64::from(f.height);
@@ -142,11 +146,11 @@ pub fn select_first_time_video_format(formats: &[CameraFormat]) -> Option<Camera
             } else {
                 (int_fps - 60 + 1000) as i32 // Deprioritize fps > 60, but still consider them
             }
-        })?;
+        });
 
     let best_formats: Vec<_> = video_formats
         .into_iter()
-        .filter(|f| f.framerate == Some(best_fps))
+        .filter(|f| best_fps.is_none() || f.framerate == best_fps)
         .cloned()
         .collect();
     select_best_codec(&best_formats)
@@ -300,6 +304,21 @@ mod tests {
     #[test]
     fn video_defaults_preserve_fallback_without_recording_framerates() {
         assert!(select_first_time_video_format(&[]).is_none());
+    }
+
+    #[test]
+    fn first_time_video_format_caps_formats_without_framerates() {
+        let formats: Vec<_> = [(4024, 3024), (3840, 2400), (3840, 2160), (1920, 1080)]
+            .into_iter()
+            .map(|(w, h)| CameraFormat {
+                framerate: None,
+                ..create_test_format(w, h, "ABGR8888", true)
+            })
+            .collect();
+        assert_eq!(
+            select_first_time_video_format(&formats),
+            Some(formats[2].clone())
+        );
     }
 
     #[test]
