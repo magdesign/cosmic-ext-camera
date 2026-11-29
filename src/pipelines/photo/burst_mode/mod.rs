@@ -42,6 +42,7 @@ pub mod fft_gpu;
 mod gpu_helpers;
 pub mod params;
 pub mod raw_dump;
+pub mod lens_shading;
 
 use crate::backends::camera::types::{CameraFrame, PixelFormat};
 use crate::gpu::{self, wgpu};
@@ -3033,8 +3034,27 @@ async fn process_burst_mode_bayer(
     report(0.0);
     let step_start = std::time::Instant::now();
     let mut planes_list: Vec<BayerPlanes> = Vec::with_capacity(frames.len());
+    // Lens shading correction as in the software ISP; the RAW stream has none.
+    // AWB gains from the ISP are measured on shading-corrected statistics.
+    let colour_temperature = frames
+        .iter()
+        .find_map(|f| f.libcamera_metadata.as_ref()?.colour_temperature);
+    let lens_shading = config
+        .camera_metadata
+        .sensor_model
+        .as_deref()
+        .and_then(|model| lens_shading::LensShading::for_sensor(model, colour_temperature));
+    info!(
+        sensor = ?config.camera_metadata.sensor_model,
+        colour_temperature,
+        lens_shading = lens_shading.is_some(),
+        "Bayer lens shading correction"
+    );
     for (i, frame) in frames.iter().enumerate() {
-        let planes = extract_bayer_planes(frame)?;
+        let mut planes = extract_bayer_planes(frame)?;
+        if let Some(lsc) = &lens_shading {
+            lsc.apply(&mut planes, frame.width, frame.height);
+        }
         debug!(
             frame = i,
             half_w = planes.width,
