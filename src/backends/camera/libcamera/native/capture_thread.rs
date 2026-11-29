@@ -1126,6 +1126,10 @@ fn run_capture_loop(
 
     info!("Entering capture loop");
     let mut last_dispatched_mjpeg_frame = None;
+    // The software ISP runs its statistics (and with them AWB) on every 4th
+    // frame only, so ColourGains is missing from the other frames' metadata.
+    let mut last_colour_gains = None;
+    let mut last_colour_temperature = None;
     let capture_copy_pool = FrameDataPool::new(CAPTURE_COPY_POOL_CACHE_CAPACITY);
 
     type MmapFB = MemoryMappedFrameBuffer<libcamera::framebuffer_allocator::FrameBuffer>;
@@ -1174,6 +1178,11 @@ fn run_capture_loop(
 
         // Extract per-frame metadata
         let mut metadata = extract_metadata(&req);
+        metadata.colour_gains = carry_colour_gains(&mut last_colour_gains, metadata.colour_gains);
+        if metadata.colour_temperature.is_some() {
+            last_colour_temperature = metadata.colour_temperature;
+        }
+        metadata.colour_temperature = last_colour_temperature;
         metadata.scaler_zoom = scaler_crop.completed(req.metadata());
         metadata.raw_layout = normal_raw_layout(&formats.vf_format_name);
 
@@ -1486,6 +1495,18 @@ fn raw_frame_metadata(metadata: &FrameMetadata, layout: Option<RawLayout>) -> Fr
     raw
 }
 
+/// Fill in the white balance gains of frames whose metadata has none with
+/// the last gains reported, so every RAW frame can be developed in colour.
+fn carry_colour_gains(
+    last: &mut Option<[f32; 2]>,
+    current: Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    if current.is_some() {
+        *last = current;
+    }
+    *last
+}
+
 /// Extract per-frame metadata from a completed request.
 fn extract_metadata(req: &libcamera::request::Request) -> FrameMetadata {
     use libcamera::controls;
@@ -1760,6 +1781,15 @@ fn compute_stride(pf: PixelFormat, width: u32, buffer_size: usize, height: u32) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colour_gains_carry_over_frames_without_awb_metadata() {
+        let mut last = None;
+        assert_eq!(super::carry_colour_gains(&mut last, None), None);
+        assert_eq!(super::carry_colour_gains(&mut last, Some([2.0, 1.5])), Some([2.0, 1.5]));
+        assert_eq!(super::carry_colour_gains(&mut last, None), Some([2.0, 1.5]));
+        assert_eq!(super::carry_colour_gains(&mut last, Some([2.2, 1.4])), Some([2.2, 1.4]));
+    }
+
     #[test]
     fn raw_frame_metadata_never_inherits_processed_scaler_crop() {
         use crate::backends::camera::zoom::{ScalerCropBounds, ZoomRect};
