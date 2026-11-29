@@ -36,6 +36,13 @@ const CHROMA_DENOISE_SHADER: &str = include_str!("../../../shaders/burst_mode/ch
 // GPU parameter structs imported from params module
 use super::params::{ChromaDenoiseParams, MergeParams, SpatialDenoiseParams};
 
+/// Strength of the spatial denoise pass after the temporal merge; 0 skips it.
+///
+/// Off: on the Poco F1 (IMX363, 8 frames) the pass removed about 30% of the
+/// real detail even at strength 0.02, while the temporal merge alone already
+/// cut the noise to a third of a single frame's. Kept for low-light tuning.
+const SPATIAL_DENOISE_STRENGTH: f32 = 0.0;
+
 use super::gpu_helpers::{self, BindingKind};
 
 /// Set of pipelines for a specific FFT tile size (16x16 or 32x32)
@@ -554,7 +561,7 @@ impl FftMergePipeline {
             width,
             height,
             noise_sd,
-            strength: 0.15, // Very light spatial denoising (temporal merge is primary)
+            strength: SPATIAL_DENOISE_STRENGTH,
             n_tiles_x: denoise_tiles_x,
             n_tiles_y: denoise_tiles_y,
             high_freq_boost: 1.5, // Gentle high-freq filtering to preserve detail
@@ -1148,23 +1155,25 @@ impl FftMergePipeline {
 
         // Step 5.5: Spatial denoising (HDR+ Section 5 post-processing)
         // Note: apply_spatial_denoise yields internally through run_4pass_wola
-        let spatial_start = std::time::Instant::now();
-        debug!("Running spatial denoising (4-pass overlapped)");
-        let frame_count = (aligned_frames.len() + 1) as u32; // +1 for reference frame
-        self.apply_spatial_denoise(
-            &output_buffer,
-            buffer_size,
-            width,
-            height,
-            noise_sd,
-            frame_count,
-            preserve_linear,
-        )
-        .await;
-        debug!(
-            elapsed_ms = spatial_start.elapsed().as_millis(),
-            "Step 5.5: spatial denoise (4-pass)"
-        );
+        if SPATIAL_DENOISE_STRENGTH > 0.0 {
+            let spatial_start = std::time::Instant::now();
+            debug!("Running spatial denoising (4-pass overlapped)");
+            let frame_count = (aligned_frames.len() + 1) as u32; // +1 for reference frame
+            self.apply_spatial_denoise(
+                &output_buffer,
+                buffer_size,
+                width,
+                height,
+                noise_sd,
+                frame_count,
+                preserve_linear,
+            )
+            .await;
+            debug!(
+                elapsed_ms = spatial_start.elapsed().as_millis(),
+                "Step 5.5: spatial denoise (4-pass)"
+            );
+        }
 
         // Chroma denoising
         let chroma_start = std::time::Instant::now();
