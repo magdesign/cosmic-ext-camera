@@ -672,6 +672,7 @@ impl AppModel {
             // Use the shared still capture Arcs (same mechanism as single photo capture)
             // These are connected to the subscription's NativeLibcameraPipeline
             let still_capture = Arc::clone(&self.still_capture);
+            self.burst_mode.raw_source = true;
             info!(
                 frame_count,
                 "Starting burst mode capture - raw frames from raw stream (multistream)"

@@ -406,6 +406,9 @@ pub struct BurstModeState {
     pub demosaic_method: crate::shaders::DemosaicMethod,
     /// Total zoom snapshotted at shutter time, independent of later controls.
     pub(crate) capture_zoom: f32,
+    /// Frames come from the RAW stream as still captures; viewfinder frames
+    /// arriving meanwhile must not start a second (preview-size) burst.
+    pub(crate) raw_source: bool,
     /// Shared atomic for processing progress updates (progress * 1000 for 0.1% precision)
     /// Only present during Processing stage
     progress_atomic: Option<Arc<std::sync::atomic::AtomicU32>>,
@@ -435,6 +438,9 @@ impl BurstModeState {
     ///
     /// Returns `true` if the target frame count has been reached.
     pub fn add_frame(&mut self, frame: Arc<CameraFrame>) -> bool {
+        if self.raw_source {
+            return false;
+        }
         if !crate::backends::camera::zoom::frame_can_represent_zoom(self.capture_zoom, &frame) {
             return false;
         }
@@ -504,6 +510,7 @@ impl BurstModeState {
     /// Start capture - clears buffer and sets state to Capturing
     pub fn start_capture(&mut self, target_frame_count: usize) {
         self.frame_buffer.clear();
+        self.raw_source = false;
         self.stage = BurstModeStage::Capturing;
         self.processing_progress = 0.0;
         self.target_frame_count = target_frame_count;
@@ -602,6 +609,7 @@ impl Default for BurstModeState {
             target_frame_count: 8, // Will be overwritten when capture starts
             demosaic_method: crate::shaders::DemosaicMethod::default(),
             capture_zoom: 1.0,
+            raw_source: false,
             progress_atomic: None,
             result_rx: None,
         }
