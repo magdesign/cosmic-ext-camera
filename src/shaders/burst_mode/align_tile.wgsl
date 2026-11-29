@@ -227,104 +227,7 @@ fn subpixel_refine_2d(costs: array<f32, 9>) -> vec2<f32> {
 // 3. Next-nearest in Y direction
 //=============================================================================
 
-@compute @workgroup_size(1, 1, 1)
-fn correct_upsampling_error(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tile_x = gid.x;
-    // Add row offset for chunked dispatch support
-    let tile_y = gid.y + params.tile_row_offset;
-
-    if (tile_x >= params.n_tiles_x || tile_y >= params.n_tiles_y) {
-        return;
-    }
-
-    // Skip if no previous level available
-    if (prev_n_tiles_x == 0u || params.prev_tile_step == 0u) {
-        return;
-    }
-
-    let tile_idx = get_tile_idx(tile_x, tile_y);
-
-    // Current tile's center pixel position
-    let tile_center_x = tile_x * params.tile_step + params.tile_size / 2u;
-    let tile_center_y = tile_y * params.tile_step + params.tile_size / 2u;
-
-    // Scale to previous level coordinates (image is 2x smaller)
-    let prev_pixel_x = tile_center_x / 2u;
-    let prev_pixel_y = tile_center_y / 2u;
-
-    // Find nearest coarse-scale tile (candidate 0)
-    let prev_tx = min(prev_pixel_x / params.prev_tile_step, prev_n_tiles_x - 1u);
-    let prev_ty = min(prev_pixel_y / params.prev_tile_step, params.prev_n_tiles_y - 1u);
-
-    // Determine which direction to look for next-nearest tiles
-    // If we're in the left half of the coarse tile, look right; otherwise look left
-    let coarse_tile_center_x = prev_tx * params.prev_tile_step + params.prev_tile_step / 2u;
-    let coarse_tile_center_y = prev_ty * params.prev_tile_step + params.prev_tile_step / 2u;
-
-    let x_dir = select(-1i, 1i, prev_pixel_x >= coarse_tile_center_x);
-    let y_dir = select(-1i, 1i, prev_pixel_y >= coarse_tile_center_y);
-
-    // Next-nearest tile in X direction (candidate 1)
-    let prev_tx_neighbor = clamp(i32(prev_tx) + x_dir, 0i, i32(prev_n_tiles_x) - 1i);
-
-    // Next-nearest tile in Y direction (candidate 2)
-    let prev_ty_neighbor = clamp(i32(prev_ty) + y_dir, 0i, i32(params.prev_n_tiles_y) - 1i);
-
-    // Get coarse-level indices
-    let idx0 = prev_ty * prev_n_tiles_x + prev_tx;                              // nearest
-    let idx1 = prev_ty * prev_n_tiles_x + u32(prev_tx_neighbor);                // next-nearest X
-    let idx2 = u32(prev_ty_neighbor) * prev_n_tiles_x + prev_tx;                // next-nearest Y
-
-    // Get alignment vectors from COARSE level, scaled up by 2
-    let align0 = prev_alignment[idx0] * 2.0;
-    let align1 = prev_alignment[idx1] * 2.0;
-    let align2 = prev_alignment[idx2] * 2.0;
-
-    // Compute L1 cost for each candidate at current level
-    // Use L1 (sum of absolute differences) as paper suggests for finest level
-    let cost0 = compute_tile_cost(tile_x, tile_y, i32(round(align0.x)), i32(round(align0.y)));
-    let cost1 = compute_tile_cost(tile_x, tile_y, i32(round(align1.x)), i32(round(align1.y)));
-    let cost2 = compute_tile_cost(tile_x, tile_y, i32(round(align2.x)), i32(round(align2.y)));
-
-    // Select best candidate and re-run search from that starting point
-    var best_initial: vec2<f32>;
-    if (cost0 <= cost1 && cost0 <= cost2) {
-        best_initial = align0;
-    } else if (cost1 <= cost2) {
-        best_initial = align1;
-    } else {
-        best_initial = align2;
-    }
-
-    // Round to integer for search grid
-    let initial_dx = i32(round(best_initial.x));
-    let initial_dy = i32(round(best_initial.y));
-
-    // Re-run local search from best candidate
-    var best_cost = 1e10;
-    var best_dx = initial_dx;
-    var best_dy = initial_dy;
-
-    let search_dist_i = i32(params.search_dist);
-
-    for (var dy = -search_dist_i; dy <= search_dist_i; dy++) {
-        for (var dx = -search_dist_i; dx <= search_dist_i; dx++) {
-            let test_dx = initial_dx + dx;
-            let test_dy = initial_dy + dy;
-
-            let cost = compute_tile_cost(tile_x, tile_y, test_dx, test_dy);
-
-            if (cost < best_cost) {
-                best_cost = cost;
-                best_dx = test_dx;
-                best_dy = test_dy;
-            }
-        }
-    }
-
-    // Store final alignment (integer for finest level)
-    alignment[tile_idx] = vec2<f32>(f32(best_dx), f32(best_dy));
-}
+// Implemented by correct_upsampling_parallel below.
 
 //=============================================================================
 // Convert RGB to grayscale luminance or extract single channel
@@ -507,5 +410,99 @@ fn align_tiles_parallel(
             let tile_idx = get_tile_idx(tile_x, tile_y);
             alignment[tile_idx] = vec2<f32>(final_dx, final_dy);
         }
+    }
+}
+
+//=============================================================================
+// Parallel upsampling-error correction - 32 threads per tile
+//
+// Pick the best of the three nearest
+// coarse-level vectors, then search the 5x5 neighbourhood around it. Threads
+// 0-2 cost the candidates and threads 0-24 the search positions at once; the
+// minimum is taken in the serial loop's order (dy outer, dx inner, first
+// minimum wins), so ties resolve identically. One thread per tile made this
+// pass take 4.9 s per frame at full resolution on an Adreno 630.
+//=============================================================================
+
+@compute @workgroup_size(32, 1, 1)
+fn correct_upsampling_parallel(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {
+    let tile_x = wid.x;
+    let tile_y = wid.y + params.tile_row_offset;
+    let t = lid.x;
+
+    // Both conditions are uniform across the workgroup.
+    if (tile_x >= params.n_tiles_x || tile_y >= params.n_tiles_y) {
+        return;
+    }
+    if (prev_n_tiles_x == 0u || params.prev_tile_step == 0u) {
+        return;
+    }
+
+    let tile_center_x = tile_x * params.tile_step + params.tile_size / 2u;
+    let tile_center_y = tile_y * params.tile_step + params.tile_size / 2u;
+    let prev_pixel_x = tile_center_x / 2u;
+    let prev_pixel_y = tile_center_y / 2u;
+    let prev_tx = min(prev_pixel_x / params.prev_tile_step, prev_n_tiles_x - 1u);
+    let prev_ty = min(prev_pixel_y / params.prev_tile_step, params.prev_n_tiles_y - 1u);
+    let coarse_tile_center_x = prev_tx * params.prev_tile_step + params.prev_tile_step / 2u;
+    let coarse_tile_center_y = prev_ty * params.prev_tile_step + params.prev_tile_step / 2u;
+    let x_dir = select(-1i, 1i, prev_pixel_x >= coarse_tile_center_x);
+    let y_dir = select(-1i, 1i, prev_pixel_y >= coarse_tile_center_y);
+    let prev_tx_neighbor = clamp(i32(prev_tx) + x_dir, 0i, i32(prev_n_tiles_x) - 1i);
+    let prev_ty_neighbor = clamp(i32(prev_ty) + y_dir, 0i, i32(params.prev_n_tiles_y) - 1i);
+    let align0 = prev_alignment[prev_ty * prev_n_tiles_x + prev_tx] * 2.0;
+    let align1 = prev_alignment[prev_ty * prev_n_tiles_x + u32(prev_tx_neighbor)] * 2.0;
+    let align2 = prev_alignment[u32(prev_ty_neighbor) * prev_n_tiles_x + prev_tx] * 2.0;
+
+    // Phase 1: candidate costs
+    if (t < 3u) {
+        let a = select(select(align2, align1, t == 1u), align0, t == 0u);
+        search_costs[t] = compute_tile_cost(tile_x, tile_y, i32(round(a.x)), i32(round(a.y)));
+    }
+    workgroupBarrier();
+    let cost0 = search_costs[0];
+    let cost1 = search_costs[1];
+    let cost2 = search_costs[2];
+    var best_initial: vec2<f32>;
+    if (cost0 <= cost1 && cost0 <= cost2) {
+        best_initial = align0;
+    } else if (cost1 <= cost2) {
+        best_initial = align1;
+    } else {
+        best_initial = align2;
+    }
+    let initial_dx = i32(round(best_initial.x));
+    let initial_dy = i32(round(best_initial.y));
+    workgroupBarrier();
+
+    // Phase 2: 5x5 search around the best candidate
+    let search_dist_i = i32(params.search_dist);
+    let search_width = 2u * params.search_dist + 1u;
+    let num_positions = search_width * search_width;
+    if (t < num_positions) {
+        let test_dx = initial_dx + i32(t % search_width) - search_dist_i;
+        let test_dy = initial_dy + i32(t / search_width) - search_dist_i;
+        search_costs[t] = compute_tile_cost(tile_x, tile_y, test_dx, test_dy);
+        search_dx[t] = test_dx;
+        search_dy[t] = test_dy;
+    }
+    workgroupBarrier();
+
+    // Phase 3: first minimum in serial order
+    if (t == 0u) {
+        var best_cost = 1e10;
+        var best_dx = initial_dx;
+        var best_dy = initial_dy;
+        for (var i = 0u; i < num_positions; i++) {
+            if (search_costs[i] < best_cost) {
+                best_cost = search_costs[i];
+                best_dx = search_dx[i];
+                best_dy = search_dy[i];
+            }
+        }
+        alignment[get_tile_idx(tile_x, tile_y)] = vec2<f32>(f32(best_dx), f32(best_dy));
     }
 }

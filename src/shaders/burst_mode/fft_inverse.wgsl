@@ -8,10 +8,10 @@ fn get_pixel_idx(x: u32, y: u32) -> u32 {
     return (y * params.width + x) * 4u;
 }
 
-fn fft_1d_row_backward(row: u32) {
+fn fft_1d_row_backward(row: u32, dm: u32) {
     let angle = -2.0 * PI / TILE_SIZE_F;
 
-    for (var dm = 0u; dm < TILE_SIZE_14; dm++) {
+    {
         var Re0 = vec4<f32>(0.0);
         var Im0 = vec4<f32>(0.0);
         var Re1 = vec4<f32>(0.0);
@@ -94,10 +94,10 @@ fn fft_1d_row_backward(row: u32) {
     }
 }
 
-fn fft_1d_col_backward(col: u32) {
+fn fft_1d_col_backward(col: u32, dn: u32) {
     let angle = -2.0 * PI / TILE_SIZE_F;
 
-    for (var dn = 0u; dn < TILE_SIZE_14; dn++) {
+    {
         var Re0 = vec4<f32>(0.0);
         var Im0 = vec4<f32>(0.0);
         var Re1 = vec4<f32>(0.0);

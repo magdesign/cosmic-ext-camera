@@ -115,10 +115,10 @@ fn raised_cosine_window(x: u32, y: u32) -> f32 {
 // 1D Radix-4 FFT along a column (forward direction)
 // Input is real-only (ref_im is zero), output to temp_re/temp_im
 //-----------------------------------------------------------------------------
-fn fft_1d_col_forward(col: u32) {
+fn fft_1d_col_forward(col: u32, dn: u32) {
     let angle = -2.0 * PI / TILE_SIZE_F;
 
-    for (var dn = 0u; dn < TILE_SIZE_14; dn++) {
+    {
         var Re0 = vec4<f32>(0.0);
         var Im0 = vec4<f32>(0.0);
         var Re1 = vec4<f32>(0.0);
@@ -198,10 +198,10 @@ fn fft_1d_col_forward(col: u32) {
 // 1D Radix-4 FFT along a row (forward direction)
 // Input from temp_re/temp_im (column FFT output), output to ref_re/ref_im
 //-----------------------------------------------------------------------------
-fn fft_1d_row_forward(row: u32) {
+fn fft_1d_row_forward(row: u32, dm: u32) {
     let angle = -2.0 * PI / TILE_SIZE_F;
 
-    for (var dm = 0u; dm < TILE_SIZE_14; dm++) {
+    {
         var Re0 = vec4<f32>(0.0);
         var Im0 = vec4<f32>(0.0);
         var Re1 = vec4<f32>(0.0);
@@ -343,12 +343,19 @@ fn spatial_denoise(
     workgroupBarrier();
 
     // Forward FFT using radix-4 (O(N log N) complexity)
-    // Column pass: each thread handles one column (lx)
-    fft_1d_col_forward(lx);
+    // One thread per (line, radix-4 iteration) pair: threads 0-63.
+    let fft_id = ly * TILE_SIZE + lx;
+    let fft_line = fft_id / TILE_SIZE_14;
+    let fft_part = fft_id % TILE_SIZE_14;
+    let fft_active = fft_id < TILE_SIZE * TILE_SIZE_14;
+    if (fft_active) {
+        fft_1d_col_forward(fft_line, fft_part);
+    }
     workgroupBarrier();
 
-    // Row pass: each thread handles one row (ly)
-    fft_1d_row_forward(ly);
+    if (fft_active) {
+        fft_1d_row_forward(fft_line, fft_part);
+    }
     workgroupBarrier();
 
     // Apply Wiener shrinkage with noise shaping (all 256 threads)
@@ -356,12 +363,14 @@ fn spatial_denoise(
     workgroupBarrier();
 
     // Backward FFT using radix-4 (inverse transform)
-    // Row pass (inverse): each thread handles one row (ly)
-    fft_1d_row_backward(ly);
+    if (fft_active) {
+        fft_1d_row_backward(fft_line, fft_part);
+    }
     workgroupBarrier();
 
-    // Column pass (inverse): each thread handles one column (lx)
-    fft_1d_col_backward(lx);
+    if (fft_active) {
+        fft_1d_col_backward(fft_line, fft_part);
+    }
     workgroupBarrier();
 
     // Accumulate output with window weighting for smooth tile blending

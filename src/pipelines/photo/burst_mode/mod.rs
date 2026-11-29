@@ -713,7 +713,7 @@ impl BurstModeGpuPipeline {
             "align_correct_upsampling",
             &align_pipeline_layout,
             &align_module,
-            "correct_upsampling_error",
+            "correct_upsampling_parallel",
         );
         let rgb_to_luminance = gpu_helpers::create_pipeline(
             &device,
@@ -1933,6 +1933,7 @@ impl BurstModeGpuPipeline {
         let mut prev_tile_step: u32 = 0;
 
         for level in (0..PYRAMID_LEVELS).rev() {
+            let level_start = std::time::Instant::now();
             let (level_w, level_h) = level_dims[level];
             let (tile_size, search_dist, use_l2) = ALIGN_LEVEL_CONFIGS[level];
             let tile_step = tile_size / 2;
@@ -1990,12 +1991,14 @@ impl BurstModeGpuPipeline {
 
                 let workgroups = (n_tiles_x, rows_this_chunk, 1);
                 if level < PYRAMID_LEVELS - 1 {
-                    self.dispatch_compute_batch(
+                    // correct_upsampling recomputes every tile from the
+                    // previous level and overwrites the result, so a plain
+                    // align_tiles pass before it would be wasted work.
+                    self.dispatch_compute(
                         &format!("align_L{}_{}", level, row_offset),
-                        &[
-                            (&self.align_tiles, &align_bg, workgroups),
-                            (&self.align_correct_upsampling, &align_bg, workgroups),
-                        ],
+                        &self.align_correct_upsampling,
+                        &align_bg,
+                        workgroups,
                     );
                 } else {
                     self.dispatch_compute(
@@ -2015,6 +2018,14 @@ impl BurstModeGpuPipeline {
             }
 
             self.yield_to_compositor().await;
+            debug!(
+                level,
+                n_tiles_x,
+                n_tiles_y,
+                chunks = n_tiles_y.div_ceil(ALIGN_ROWS_PER_CHUNK),
+                elapsed_ms = level_start.elapsed().as_millis(),
+                "Alignment level done"
+            );
 
             prev_n_tiles_x = n_tiles_x;
             prev_n_tiles_y = n_tiles_y;

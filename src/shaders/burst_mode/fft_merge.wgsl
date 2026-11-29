@@ -179,11 +179,11 @@ const TILE_SIZE_34: u32 = 12u;  // TILE_SIZE * 3 / 4
 // 1D Radix-4 FFT along a row (forward direction)
 // Reads from temp arrays, writes to output arrays
 //-----------------------------------------------------------------------------
-fn fft_1d_row_forward(row: u32, is_ref: bool) {
+fn fft_1d_row_forward(row: u32, is_ref: bool, dm: u32) {
     let angle = -2.0 * PI / TILE_SIZE_F;
 
     // Compute 4 outputs per iteration of dm (total tile_size/4 iterations)
-    for (var dm = 0u; dm < TILE_SIZE_14; dm++) {
+    {
         // Initialize 4 small DFT accumulators
         var Re0 = vec4<f32>(0.0);
         var Im0 = vec4<f32>(0.0);
@@ -284,10 +284,10 @@ fn fft_1d_row_forward(row: u32, is_ref: bool) {
 //-----------------------------------------------------------------------------
 // 1D Radix-4 FFT along a column (forward direction)
 //-----------------------------------------------------------------------------
-fn fft_1d_col_forward(col: u32, is_ref: bool) {
+fn fft_1d_col_forward(col: u32, is_ref: bool, dn: u32) {
     let angle = -2.0 * PI / TILE_SIZE_F;
 
-    for (var dn = 0u; dn < TILE_SIZE_14; dn++) {
+    {
         var Re0 = vec4<f32>(0.0);
         var Im0 = vec4<f32>(0.0);
         var Re1 = vec4<f32>(0.0);
@@ -381,25 +381,34 @@ fn fft_1d_col_forward(col: u32, is_ref: bool) {
 //-----------------------------------------------------------------------------
 // Forward 2D FFT - Column FFT then Row FFT
 //-----------------------------------------------------------------------------
+// Each 1D FFT is 4 independent radix-4 iterations; one thread per (line,
+// iteration) pair, i.e. threads 0-63. Letting every thread of a column (or
+// row) compute the whole line, as before, did the same work 16 times.
 fn forward_dft_2d_parallel(lx: u32, ly: u32, is_ref: bool) {
-    // Each thread handles one column for column FFT
-    fft_1d_col_forward(lx, is_ref);
+    let id = ly * TILE_SIZE + lx;
+    if (id < TILE_SIZE * TILE_SIZE_14) {
+        fft_1d_col_forward(id / TILE_SIZE_14, is_ref, id % TILE_SIZE_14);
+    }
     workgroupBarrier();
 
-    // Each thread handles one row for row FFT
-    fft_1d_row_forward(ly, is_ref);
+    if (id < TILE_SIZE * TILE_SIZE_14) {
+        fft_1d_row_forward(id / TILE_SIZE_14, is_ref, id % TILE_SIZE_14);
+    }
 }
 
 //-----------------------------------------------------------------------------
 // Backward 2D FFT - Row FFT then Column FFT
 //-----------------------------------------------------------------------------
 fn backward_dft_2d_parallel(lx: u32, ly: u32) {
-    // Each thread handles one row for row FFT
-    fft_1d_row_backward(ly);
+    let id = ly * TILE_SIZE + lx;
+    if (id < TILE_SIZE * TILE_SIZE_14) {
+        fft_1d_row_backward(id / TILE_SIZE_14, id % TILE_SIZE_14);
+    }
     workgroupBarrier();
 
-    // Each thread handles one column for column FFT
-    fft_1d_col_backward(lx);
+    if (id < TILE_SIZE * TILE_SIZE_14) {
+        fft_1d_col_backward(id / TILE_SIZE_14, id % TILE_SIZE_14);
+    }
 }
 
 //=============================================================================
@@ -899,155 +908,133 @@ fn calculate_rms(@builtin(global_invocation_id) gid: vec3<u32>) {
 //
 // IMPORTANT: Uses 2x tile size spatial support with cosine weighting
 // to match hdr-plus-swift frequency.metal:253-282
-@compute @workgroup_size(1, 1)
-fn calculate_mismatch(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tile_x = gid.x;
-    let tile_y = gid.y;
+// Per-tile reductions use 64 threads per tile (one workgroup per tile, as
+// dispatched); a single thread per tile took 360 ms per frame on an Adreno 630.
+const REDUCE_THREADS: u32 = 64u;
+var<workgroup> reduce_a: array<vec4<f32>, 64>;
+var<workgroup> reduce_b: array<vec4<f32>, 64>;
+var<workgroup> reduce_w: array<f32, 64>;
 
+@compute @workgroup_size(64, 1, 1)
+fn calculate_mismatch(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {
+    let tile_x = wid.x;
+    let tile_y = wid.y;
+    let t = lid.x;
     if (tile_x >= params.n_tiles_x || tile_y >= params.n_tiles_y) {
         return;
     }
-
-    // Get per-channel noise estimate for this tile (already computed)
     let tile_idx = get_tile_idx(tile_x, tile_y);
-    let noise_est = rms_texture[tile_idx];
-
-    // Tile center position
     let x0 = i32(tile_x * TILE_SIZE);
     let y0 = i32(tile_y * TILE_SIZE);
-
-    // Use 2x tile size spatial support with cosine weighting (matching hdr-plus-swift)
-    // Support region: [x0 - tile_size/2, x0 + tile_size*3/2)
     let half_tile = i32(TILE_SIZE / 2u);
+    // Support window: tile plus half a tile on each side, clipped to the image
     let x_start = max(0i, x0 - half_tile);
     let x_end = min(i32(params.width), x0 + i32(TILE_SIZE) + half_tile);
     let y_start = max(0i, y0 - half_tile);
     let y_end = min(i32(params.height), y0 + i32(TILE_SIZE) + half_tile);
+    let win_w = u32(max(x_end - x_start, 0i));
+    let win_n = win_w * u32(max(y_end - y_start, 0i));
 
     var sum_diff = vec4<f32>(0.0);
     var weight_sum = 0.0;
-    var max_diff = vec4<f32>(0.0);  // Track max difference for localized motion detection
-
-    // Cosine window parameters (matching hdr-plus-swift: 0.5 - 0.17*cos(...))
-    let support_size = 2.0 * TILE_SIZE_F;  // 2x tile size
-
-    for (var py = y_start; py < y_end; py++) {
-        for (var px = x_start; px < x_end; px++) {
-            let idx = get_pixel_idx(u32(px), u32(py));
-
-            let ref_pixel = vec4<f32>(reference[idx], reference[idx + 1u], reference[idx + 2u], reference[idx + 3u]);
-            let aligned_pixel = vec4<f32>(aligned[idx], aligned[idx + 1u], aligned[idx + 2u], aligned[idx + 3u]);
-
-            let pixel_diff = abs(ref_pixel - aligned_pixel);
-
-            // Calculate cosine window weight based on distance from tile start
-            // Following hdr-plus-swift: norm_cosine = (0.5 - 0.17*cos(angle*(dx+0.5))) * (0.5 - 0.17*cos(angle*(dy+0.5)))
-            let dx = f32(px - x_start);
-            let dy = f32(py - y_start);
-            let angle_x = 2.0 * PI / support_size;
-            let angle_y = 2.0 * PI / support_size;
-            let norm_cosine_x = 0.5 - 0.17 * cos(angle_x * (dx + 0.5));
-            let norm_cosine_y = 0.5 - 0.17 * cos(angle_y * (dy + 0.5));
-            let norm_cosine = norm_cosine_x * norm_cosine_y;
-
-            sum_diff += norm_cosine * pixel_diff;
-            weight_sum += norm_cosine;
-
-            // Track max difference within core tile region for localized motion
-            // Core region is the central tile (not the extended support)
-            if (px >= x0 && px < x0 + i32(TILE_SIZE) && py >= y0 && py < y0 + i32(TILE_SIZE)) {
-                max_diff = max(max_diff, pixel_diff);
-            }
+    var max_diff = vec4<f32>(0.0);  // Within the tile proper, for localized motion
+    let support_size = 2.0 * TILE_SIZE_F;
+    let angle = 2.0 * PI / support_size;
+    for (var i = t; i < win_n; i += REDUCE_THREADS) {
+        let px = x_start + i32(i % win_w);
+        let py = y_start + i32(i / win_w);
+        let idx = get_pixel_idx(u32(px), u32(py));
+        let ref_pixel = vec4<f32>(reference[idx], reference[idx + 1u], reference[idx + 2u], reference[idx + 3u]);
+        let aligned_pixel = vec4<f32>(aligned[idx], aligned[idx + 1u], aligned[idx + 2u], aligned[idx + 3u]);
+        let pixel_diff = abs(ref_pixel - aligned_pixel);
+        // Modified raised cosine weight over the support window
+        let norm_cosine_x = 0.5 - 0.17 * cos(angle * (f32(px - x_start) + 0.5));
+        let norm_cosine_y = 0.5 - 0.17 * cos(angle * (f32(py - y_start) + 0.5));
+        let norm_cosine = norm_cosine_x * norm_cosine_y;
+        sum_diff += norm_cosine * pixel_diff;
+        weight_sum += norm_cosine;
+        if (px >= x0 && px < x0 + i32(TILE_SIZE) && py >= y0 && py < y0 + i32(TILE_SIZE)) {
+            max_diff = max(max_diff, pixel_diff);
         }
     }
+    reduce_a[t] = sum_diff;
+    reduce_b[t] = max_diff;
+    reduce_w[t] = weight_sum;
+    workgroupBarrier();
+    for (var stride = REDUCE_THREADS / 2u; stride > 0u; stride /= 2u) {
+        if (t < stride) {
+            reduce_a[t] += reduce_a[t + stride];
+            reduce_b[t] = max(reduce_b[t], reduce_b[t + stride]);
+            reduce_w[t] += reduce_w[t + stride];
+        }
+        workgroupBarrier();
+    }
 
-    // Weighted average difference
-    let avg_diff = sum_diff / max(weight_sum, 1.0);
-
-    // Noise normalization denominator
-    let noise_denom = sqrt(noise_est + vec4<f32>(1.0));
-
-    // HDR+ mismatch formula matching hdr-plus-swift frequency.metal:286
-    // Using per-channel noise estimate for better accuracy
-    let avg_mismatch4 = avg_diff / noise_denom;
-    let avg_mismatch = 0.25 * (avg_mismatch4.x + avg_mismatch4.y + avg_mismatch4.z + avg_mismatch4.w);
-
-    // Max-based mismatch for localized motion detection
-    // This catches small moving objects that would be averaged out
-    let max_mismatch4 = max_diff / noise_denom;
-    let max_mismatch = 0.25 * (max_mismatch4.x + max_mismatch4.y + max_mismatch4.z + max_mismatch4.w);
-
-    // Blend average and max: use max when it indicates significant localized motion
-    // If max is much higher than average, there's likely localized motion
-    // Weight max very heavily (0.8) since localized motion causes ghosts even if average is low
-    let mismatch = max(avg_mismatch, 0.2 * avg_mismatch + 0.8 * max_mismatch);
-
-    mismatch_texture[tile_idx] = clamp(mismatch, 0.0, 1.0);
+    if (t == 0u) {
+        let noise_est = rms_texture[tile_idx];
+        let avg_diff = reduce_a[0] / max(reduce_w[0], 1.0);
+        let noise_denom = sqrt(noise_est + vec4<f32>(1.0));
+        let avg_mismatch4 = avg_diff / noise_denom;
+        let avg_mismatch = 0.25 * (avg_mismatch4.x + avg_mismatch4.y + avg_mismatch4.z + avg_mismatch4.w);
+        let max_mismatch4 = reduce_b[0] / noise_denom;
+        let max_mismatch = 0.25 * (max_mismatch4.x + max_mismatch4.y + max_mismatch4.z + max_mismatch4.w);
+        let mismatch = max(avg_mismatch, 0.2 * avg_mismatch + 0.8 * max_mismatch);
+        mismatch_texture[tile_idx] = clamp(mismatch, 0.0, 1.0);
+    }
 }
 
 // Calculate highlight normalization per tile
 // Detects clipped/saturated pixels and reduces their influence
 // Based on hdr-plus-swift calculate_highlights_norm_rgba
-@compute @workgroup_size(1, 1)
-fn calculate_highlights_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let tile_x = gid.x;
-    let tile_y = gid.y;
-
+@compute @workgroup_size(64, 1, 1)
+fn calculate_highlights_norm(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {
+    let tile_x = wid.x;
+    let tile_y = wid.y;
+    let t = lid.x;
     if (tile_x >= params.n_tiles_x || tile_y >= params.n_tiles_y) {
         return;
     }
-
-    // Exposure factor from params (1.0 for uniform exposure bursts)
-    // For HDR brackets, this would be the relative exposure of this frame
-    let exposure_factor = params.exposure_factor;
-
+    let bright_threshold = 0.5;
+    let saturated_threshold = 0.99;
     var clipped_count = 0.0;
     var total_count = 0.0;
-
-    // Threshold for considering a pixel "bright" (50% of max)
-    let bright_threshold = 0.5;
-    // Threshold for considering a pixel "saturated" (99% of max)
-    let saturated_threshold = 0.99;
-
-    for (var dy = 0u; dy < TILE_SIZE; dy++) {
-        for (var dx = 0u; dx < TILE_SIZE; dx++) {
-            let px = tile_x * TILE_SIZE + dx;
-            let py = tile_y * TILE_SIZE + dy;
-
-            if (px < params.width && py < params.height) {
-                let idx = get_pixel_idx(px, py);
-                let pixel = vec4<f32>(
-                    aligned[idx],
-                    aligned[idx + 1u],
-                    aligned[idx + 2u],
-                    aligned[idx + 3u]
-                );
-
-                // Get max channel value
-                let pixel_max = max(max(pixel.x, pixel.y), pixel.z);
-
-                // Smooth contribution between bright_threshold and saturated_threshold
-                let contribution = clamp((pixel_max - bright_threshold) / (saturated_threshold - bright_threshold), 0.0, 1.0);
-                clipped_count += contribution;
-                total_count += 1.0;
-            }
+    for (var i = t; i < TILE_SIZE * TILE_SIZE; i += REDUCE_THREADS) {
+        let px = tile_x * TILE_SIZE + i % TILE_SIZE;
+        let py = tile_y * TILE_SIZE + i / TILE_SIZE;
+        if (px < params.width && py < params.height) {
+            let idx = get_pixel_idx(px, py);
+            let pixel = vec4<f32>(aligned[idx], aligned[idx + 1u], aligned[idx + 2u], aligned[idx + 3u]);
+            let pixel_max = max(max(pixel.x, pixel.y), pixel.z);
+            clipped_count += clamp((pixel_max - bright_threshold) / (saturated_threshold - bright_threshold), 0.0, 1.0);
+            total_count += 1.0;
         }
     }
+    reduce_w[t] = clipped_count;
+    reduce_a[t] = vec4<f32>(total_count, 0.0, 0.0, 0.0);
+    workgroupBarrier();
+    for (var stride = REDUCE_THREADS / 2u; stride > 0u; stride /= 2u) {
+        if (t < stride) {
+            reduce_w[t] += reduce_w[t + stride];
+            reduce_a[t] += reduce_a[t + stride];
+        }
+        workgroupBarrier();
+    }
 
-    // Calculate fraction of clipped highlights
-    let clipped_fraction = clipped_count / max(total_count, 1.0);
-
-    // Transform to correction factor:
-    // More clipped pixels = lower norm = less influence from this tile
-    // (1 - fraction)^2 gives strong suppression for heavily clipped tiles
-    let highlights_norm = clamp(
-        (1.0 - clipped_fraction) * (1.0 - clipped_fraction),
-        0.04 / max(exposure_factor, 1.0),
-        1.0
-    );
-
-    let tile_idx = get_tile_idx(tile_x, tile_y);
-    highlights_norm_texture[tile_idx] = highlights_norm;
+    if (t == 0u) {
+        let clipped_fraction = reduce_w[0] / max(reduce_a[0].x, 1.0);
+        let highlights_norm = clamp(
+            (1.0 - clipped_fraction) * (1.0 - clipped_fraction),
+            0.04 / max(params.exposure_factor, 1.0),
+            1.0
+        );
+        highlights_norm_texture[get_tile_idx(tile_x, tile_y)] = highlights_norm;
+    }
 }
 
 //=============================================================================
