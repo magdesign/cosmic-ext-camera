@@ -276,9 +276,102 @@ pub(crate) fn inverse_oriented_crop(
     }
 }
 
+/// The part of a RAW frame that the processed (preview) stream shows, as
+/// `(x, y, w, h)` in RAW sensor coordinates.
+///
+/// libcamera's software ISP produces a stream of another aspect ratio than
+/// the sensor from the first rows (or columns) of the RAW buffer that have
+/// that ratio, scaled uniformly; RAW frames always cover the whole sensor. On
+/// the Poco F1 the 16:10 preview of the 4:3 IMX363 shows sensor rows 0..2520
+/// only (measured by registering processed and RAW photos of one scene: 1.05x
+/// uniform scale, no vertical offset). This crop is not reported in the
+/// ScalerCrop metadata, so it is derived from the sizes.
+pub(crate) fn preview_window_in_raw(
+    raw_w: u32,
+    raw_h: u32,
+    preview_w: u32,
+    preview_h: u32,
+) -> (u32, u32, u32, u32) {
+    if preview_w == 0 || preview_h == 0 || raw_w == 0 || raw_h == 0 {
+        return (0, 0, raw_w, raw_h);
+    }
+    let (raw_w64, raw_h64) = (u64::from(raw_w), u64::from(raw_h));
+    let (pw, ph) = (u64::from(preview_w), u64::from(preview_h));
+    let (win_w, win_h) = if raw_w64 * ph > raw_h64 * pw {
+        // RAW is wider than the preview: full height, narrower width.
+        (((raw_h64 * pw + ph / 2) / ph).min(raw_w64), raw_h64)
+    } else {
+        (raw_w64, ((raw_w64 * ph + pw / 2) / pw).min(raw_h64))
+    };
+    (0, 0, win_w as u32, win_h as u32)
+}
+
+/// Crop of a RAW frame for a photo framed on the processed preview.
+///
+/// `oriented_crop(w, h)` computes the crop in display orientation for an
+/// image of `w` x `h` (the same cover / aspect math as for processed photos);
+/// it is applied to the region the preview shows, which is then placed in the
+/// RAW frame. Returns `None` when the whole RAW frame is kept.
+pub(crate) fn raw_capture_crop(
+    raw_w: u32,
+    raw_h: u32,
+    preview_size: Option<(u32, u32)>,
+    rotation: crate::backends::camera::types::SensorRotation,
+    oriented_crop: impl FnOnce(u32, u32) -> (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let (wx, wy, ww, wh) = match preview_size {
+        Some((pw, ph)) => preview_window_in_raw(raw_w, raw_h, pw, ph),
+        None => (0, 0, raw_w, raw_h),
+    };
+    let (ow, oh) = if rotation.swaps_dimensions() {
+        (wh, ww)
+    } else {
+        (ww, wh)
+    };
+    let (x, y, w, h) = oriented_crop(ow, oh);
+    if (wx, wy, ww, wh) == (0, 0, raw_w, raw_h) && (x, y, w, h) == (0, 0, ow, oh) {
+        return None;
+    }
+    let (sx, sy, sw, sh) = inverse_oriented_crop((x, y, w, h), ww, wh, rotation);
+    Some((sx + wx, sy + wy, sw, sh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_window_is_the_first_rows_of_the_preview_ratio() {
+        // Poco F1: 16:10 preview of the 4:3 IMX363 (registered on photos).
+        assert_eq!(preview_window_in_raw(4032, 3024, 1728, 1080), (0, 0, 4032, 2520));
+        assert_eq!(preview_window_in_raw(4032, 3024, 3840, 2400), (0, 0, 4032, 2520));
+        // Same ratio: the whole frame. Narrower preview: first columns.
+        assert_eq!(preview_window_in_raw(4032, 3024, 2016, 1512), (0, 0, 4032, 3024));
+        assert_eq!(preview_window_in_raw(4000, 3000, 1000, 1000), (0, 0, 3000, 3000));
+        assert_eq!(preview_window_in_raw(4032, 3024, 0, 0), (0, 0, 4032, 3024));
+    }
+
+    #[test]
+    fn raw_crop_lands_inside_the_window_the_preview_shows() {
+        use crate::backends::camera::types::SensorRotation;
+        // A crop of the top 80% of the preview window, in sensor orientation.
+        let crop = raw_capture_crop(4032, 3024, Some((1728, 1080)), SensorRotation::None, |w, h| {
+            assert_eq!((w, h), (4032, 2520));
+            (0, 0, w, h * 4 / 5)
+        });
+        assert_eq!(crop, Some((0, 0, 4032, 2016)));
+        // Rotated sensor: the closure sees display orientation.
+        let crop = raw_capture_crop(4032, 3024, Some((1728, 1080)), SensorRotation::Rotate90, |w, h| {
+            assert_eq!((w, h), (2520, 4032));
+            (0, 0, w, h)
+        });
+        assert_eq!(crop, Some((0, 0, 4032, 2520)));
+        // No preview size and no crop: the whole RAW frame.
+        assert_eq!(
+            raw_capture_crop(4032, 3024, None, SensorRotation::None, |w, h| (0, 0, w, h)),
+            None
+        );
+    }
 
     /// The phone's real chrome: a 47 px header and a ~174 px control bar. The
     /// asymmetry is the whole reason this module exists, so it is the default

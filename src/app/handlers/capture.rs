@@ -453,6 +453,12 @@ impl AppModel {
         let cover_target_ratio = self
             .photo_aspect_ratio
             .display_ratio(self.screen_is_portrait());
+        // The RAW frame covers the whole sensor, the preview only part of it.
+        let preview_size = self
+            .current_frame
+            .as_ref()
+            .filter(|preview| !preview.format.is_bayer())
+            .map(|preview| (preview.width, preview.height));
 
         let encoding_format: crate::pipelines::photo::EncodingFormat =
             self.config.photo_output_format.into();
@@ -493,39 +499,30 @@ impl AppModel {
                             "Raw frame captured from still stream"
                         );
 
-                        let (rw, rh) = if geometry_rotation.swaps_dimensions() {
-                            (frame.height, frame.width)
-                        } else {
-                            (frame.width, frame.height)
-                        };
-                        let crop_rect = {
-                            let (x, y, w, h) = if preview_fit_to_view {
-                                photo_aspect_ratio.crop_rect(
-                                    rw,
-                                    rh,
-                                    geometry_rotation.swaps_dimensions(),
-                                )
-                            } else {
-                                crate::app::preview_geometry::cover_capture_crop(
-                                    rw,
-                                    rh,
-                                    cover_screen_w,
-                                    cover_screen_h,
-                                    cover_insets,
-                                    cover_target_ratio,
-                                )
-                            };
-                            if x == 0 && y == 0 && w == rw && h == rh {
-                                None
-                            } else {
-                                Some(crate::app::preview_geometry::inverse_oriented_crop(
-                                    (x, y, w, h),
-                                    frame.width,
-                                    frame.height,
-                                    geometry_rotation,
-                                ))
-                            }
-                        };
+                        let crop_rect = crate::app::preview_geometry::raw_capture_crop(
+                            frame.width,
+                            frame.height,
+                            preview_size,
+                            geometry_rotation,
+                            |rw, rh| {
+                                if preview_fit_to_view {
+                                    photo_aspect_ratio.crop_rect(
+                                        rw,
+                                        rh,
+                                        geometry_rotation.swaps_dimensions(),
+                                    )
+                                } else {
+                                    crate::app::preview_geometry::cover_capture_crop(
+                                        rw,
+                                        rh,
+                                        cover_screen_w,
+                                        cover_screen_h,
+                                        cover_insets,
+                                        cover_target_ratio,
+                                    )
+                                }
+                            },
+                        );
 
                         let config = PostProcessingConfig {
                             filter_type,
@@ -872,34 +869,34 @@ impl AppModel {
         {
             self.motion_photo_burst_frame_crop(frame)
         } else if let Some(frame) = frames.first() {
-            let (rw, rh) = if geometry_rotation.swaps_dimensions() {
-                (frame.height, frame.width)
-            } else {
-                (frame.width, frame.height)
-            };
-            let (x, y, w, h) = if self.preview_fit_to_view {
-                self.photo_aspect_ratio
-                    .crop_rect(rw, rh, geometry_rotation.swaps_dimensions())
-            } else {
-                crate::app::preview_geometry::cover_capture_crop(
-                    rw,
-                    rh,
-                    self.screen_width,
-                    self.screen_height,
-                    self.settled_bar_insets(),
-                    self.photo_aspect_ratio.display_ratio(portrait),
-                )
-            };
-            if x == 0 && y == 0 && w == rw && h == rh {
-                None
-            } else {
-                Some(crate::app::preview_geometry::inverse_oriented_crop(
-                    (x, y, w, h),
-                    frame.width,
-                    frame.height,
-                    geometry_rotation,
-                ))
-            }
+            // RAW frames cover the whole sensor; the preview shows only the
+            // part matching its aspect ratio. Frame within that part.
+            let preview_size = self
+                .current_frame
+                .as_ref()
+                .filter(|preview| !preview.format.is_bayer())
+                .map(|preview| (preview.width, preview.height));
+            crate::app::preview_geometry::raw_capture_crop(
+                frame.width,
+                frame.height,
+                preview_size,
+                geometry_rotation,
+                |rw, rh| {
+                    if self.preview_fit_to_view {
+                        self.photo_aspect_ratio
+                            .crop_rect(rw, rh, geometry_rotation.swaps_dimensions())
+                    } else {
+                        crate::app::preview_geometry::cover_capture_crop(
+                            rw,
+                            rh,
+                            self.screen_width,
+                            self.screen_height,
+                            self.settled_bar_insets(),
+                            self.photo_aspect_ratio.display_ratio(portrait),
+                        )
+                    }
+                },
+            )
         } else {
             None
         };
