@@ -22,6 +22,15 @@ struct TonemapParams {
     gamma: f32,              // Output gamma (typically 2.2 for sRGB)
     dither_strength: f32,    // Dithering strength (typically 1.0/255.0)
     avg_brightness: f32,     // Scene average brightness for adaptive gamma (HDR+ Section 6)
+    // The image is processed in horizontal strips so that no buffer binding
+    // exceeds the device limit (128 MiB on Adreno 630 = 12 MP RGBA f32).
+    row_offset: u32,         // First image row of this strip
+    strip_rows: u32,         // Rows in this strip (input/output bindings hold only these)
+    // Non-zero for scene-linear input (RAW pipeline): apply only the camera
+    // ISP's own output curve, x^(1/gamma), so a burst photo has the same tones
+    // as a single photo developed by libcamera's software ISP.
+    isp_gamma: u32,
+    _pad1: u32,
 }
 
 // Input merged frame (RGBA f32, linear)
@@ -53,6 +62,7 @@ var<uniform> block_size: u32;
 // Utility functions
 //=============================================================================
 
+// y is relative to the strip: the bindings start at row params.row_offset.
 fn get_pixel_idx(x: u32, y: u32) -> u32 {
     return (y * params.width + x) * 4u;
 }
@@ -231,14 +241,26 @@ fn linear_to_srgb(x: f32) -> f32 {
 @compute @workgroup_size(16, 16)
 fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
-    let y = gid.y;
+    let strip_y = gid.y;
+    let y = params.row_offset + strip_y;
 
-    if (x >= params.width || y >= params.height) {
+    if (x >= params.width || strip_y >= params.strip_rows || y >= params.height) {
         return;
     }
 
-    let pixel = load_pixel(x, y);
+    let pixel = load_pixel(x, strip_y);
     let rgb = vec3<f32>(pixel.x, pixel.y, pixel.z);
+
+    if (params.isp_gamma != 0u) {
+        // Same order as libcamera's software ISP: clip after CCM, then gamma.
+        var isp = pow(clamp(rgb, vec3(0.0), vec3(1.0)), vec3(1.0 / params.gamma));
+        if (params.dither_strength > 0.0) {
+            isp += vec3(triangular_dither(x, y, 0u), triangular_dither(x, y, 1u),
+                        triangular_dither(x, y, 2u)) * params.dither_strength;
+        }
+        store_pixel(x, strip_y, vec4<f32>(clamp(isp, vec3(0.0), vec3(1.0)), pixel.w));
+        return;
+    }
 
     // Compute pixel luminance
     let lum = rgb_to_luminance(rgb);
@@ -306,7 +328,7 @@ fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
         final_b = clamp(final_b + dither_b, 0.0, 1.0);
     }
 
-    store_pixel(x, y, vec4<f32>(clamp(vec3(final_r, final_g, final_b), vec3(0.0), vec3(1.0)), pixel.w));
+    store_pixel(x, strip_y, vec4<f32>(clamp(vec3(final_r, final_g, final_b), vec3(0.0), vec3(1.0)), pixel.w));
 }
 
 //=============================================================================
@@ -319,8 +341,10 @@ struct LocalLumParams {
     block_size: u32,
     lum_width: u32,
     lum_height: u32,
-    _padding0: u32,
-    _padding1: u32,
+    // Strip of luminance rows [lum_row_offset, lum_row_end); lum_input holds
+    // the image rows from lum_row_offset * block_size on.
+    lum_row_offset: u32,
+    lum_row_end: u32,
     _padding2: u32,
 }
 
@@ -345,11 +369,12 @@ var<storage, read_write> global_brightness_accum: array<atomic<u32>>;  // [0]=su
 @compute @workgroup_size(16, 16)
 fn compute_local_luminance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lx = gid.x;
-    let ly = gid.y;
+    let ly = lum_params.lum_row_offset + gid.y;
 
-    if (lx >= lum_params.lum_width || ly >= lum_params.lum_height) {
+    if (lx >= lum_params.lum_width || ly >= lum_params.lum_height || ly >= lum_params.lum_row_end) {
         return;
     }
+    let first_row = lum_params.lum_row_offset * lum_params.block_size;
 
     var sum = 0.0;
     var count = 0.0;
@@ -363,7 +388,7 @@ fn compute_local_luminance(@builtin(global_invocation_id) gid: vec3<u32>) {
             let py = start_y + dy;
 
             if (px < lum_params.width && py < lum_params.height) {
-                let idx = (py * lum_params.width + px) * 4u;
+                let idx = ((py - first_row) * lum_params.width + px) * 4u;
                 let r = lum_input[idx];
                 let g = lum_input[idx + 1u];
                 let b = lum_input[idx + 2u];

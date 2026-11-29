@@ -106,8 +106,10 @@ pub struct LocalLumParams {
     pub block_size: u32,
     pub lum_width: u32,
     pub lum_height: u32,
-    pub _padding0: u32,
-    pub _padding1: u32,
+    /// First luminance row of the strip being processed
+    pub lum_row_offset: u32,
+    /// End (exclusive) of the luminance rows of the strip
+    pub lum_row_end: u32,
     pub _padding2: u32,
 }
 

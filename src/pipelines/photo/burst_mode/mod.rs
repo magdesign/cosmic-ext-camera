@@ -167,6 +167,31 @@ const ALIGN_LEVEL_CONFIGS: [(u32, u32, bool); PYRAMID_LEVELS] = [
     (8, 4, true),   // Level 3 (1/8): L2 metric, larger search
 ];
 
+/// Rows per tone-mapping strip: as many as fit into one storage binding,
+/// rounded down to a multiple of 16 rows. Every strip offset is then a
+/// multiple of 16 rows, which keeps it on 8-row luminance blocks and (with
+/// 16-byte pixels) a multiple of 256 bytes, the largest offset alignment
+/// WebGPU allows.
+fn tonemap_strip_rows(
+    height: u32,
+    row_bytes: u64,
+    max_binding: u64,
+    offset_alignment: u64,
+) -> Result<u32, String> {
+    const ROW_STEP: u64 = 16;
+    if height == 0 || row_bytes == 0 {
+        return Err("Empty tone-map input".into());
+    }
+    if (ROW_STEP * row_bytes) % offset_alignment.max(1) != 0 {
+        return Err("Tone-map strips cannot meet the binding offset alignment".into());
+    }
+    let rows = (max_binding / row_bytes) / ROW_STEP * ROW_STEP;
+    if rows == 0 {
+        return Err("Tone-map rows exceed the storage binding limit".into());
+    }
+    Ok(rows.min(u64::from(height)) as u32)
+}
+
 /// Burst mode processing configuration
 #[derive(Debug, Clone)]
 pub struct BurstModeConfig {
@@ -2122,14 +2147,18 @@ impl BurstModeGpuPipeline {
                 height: merged.height,
             },
             config,
+            false,
         )
         .await
     }
 
+    /// Tone map a merged frame. `input_is_linear` is true for scene-linear
+    /// input (the RAW pipeline) and false for gamma-encoded 8-bit frames.
     pub async fn apply_tonemap_linear(
         &self,
         merged: &LinearMergedFrame,
         config: &BurstModeConfig,
+        input_is_linear: bool,
     ) -> Result<MergedFrame, String> {
         debug!("Applying tone mapping (GPU)");
         if merged.width == 0
@@ -2155,6 +2184,24 @@ impl BurstModeGpuPipeline {
         let lum_height = height.div_ceil(block_size);
         let lum_size = (lum_width * lum_height) as usize;
 
+        // Process the image in horizontal strips so that no storage binding
+        // exceeds the device limit (128 MiB on Adreno 630, while a 12 MP
+        // RGBA f32 image is 195 MB). A multiple of 16 rows keeps the binding
+        // offsets 256-byte aligned and the strips on luminance block rows.
+        let row_bytes = u64::from(width) * 4 * std::mem::size_of::<f32>() as u64;
+        let limits = self.device.limits();
+        let strip_rows = tonemap_strip_rows(
+            height,
+            row_bytes,
+            u64::from(limits.max_storage_buffer_binding_size),
+            u64::from(limits.min_storage_buffer_offset_alignment),
+        )?;
+        let strips: Vec<(u32, u32)> = (0..height)
+            .step_by(strip_rows as usize)
+            .map(|row| (row, strip_rows.min(height - row)))
+            .collect();
+        debug!(strip_rows, strips = strips.len(), "Tone mapping in strips");
+
         // Create buffers
         let input_buffer = self.create_storage_buffer(
             "tonemap_input",
@@ -2172,22 +2219,6 @@ impl BurstModeGpuPipeline {
             (lum_size * std::mem::size_of::<f32>()) as u64,
         );
 
-        let local_lum_params = LocalLumParams {
-            width,
-            height,
-            block_size,
-            lum_width,
-            lum_height,
-            _padding0: 0,
-            _padding1: 0,
-            _padding2: 0,
-        };
-
-        let local_lum_params_buffer = self.create_uniform_buffer(
-            "local_lum_params",
-            std::mem::size_of::<LocalLumParams>() as u64,
-        );
-
         // TonemapParams for main tonemap shader
         #[repr(C)]
         #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -2200,13 +2231,11 @@ impl BurstModeGpuPipeline {
             gamma: f32,
             dither_strength: f32,
             avg_brightness: f32, // Scene brightness for adaptive gamma (HDR+ Section 6)
+            row_offset: u32,
+            strip_rows: u32,
+            isp_gamma: u32,
+            _pad1: u32,
         }
-
-        // TonemapParams will be created later with adaptive shadow_boost
-        let params_buffer = self.create_uniform_buffer(
-            "tonemap_params",
-            std::mem::size_of::<TonemapParams>() as u64,
-        );
 
         // Create uniform buffers for lum_width, lum_height, block_size (single u32 each)
         let lum_width_buffer =
@@ -2221,12 +2250,6 @@ impl BurstModeGpuPipeline {
         // Write data to buffers
         self.queue
             .write_buffer(&input_buffer, 0, bytemuck::cast_slice(input_f32));
-        self.queue.write_buffer(
-            &local_lum_params_buffer,
-            0,
-            bytemuck::cast_slice(&[local_lum_params]),
-        );
-        // Note: params_buffer will be written later after computing adaptive shadow_boost
         self.queue
             .write_buffer(&lum_width_buffer, 0, bytemuck::cast_slice(&[lum_width]));
         self.queue
@@ -2235,7 +2258,7 @@ impl BurstModeGpuPipeline {
             .write_buffer(&block_size_buffer, 0, bytemuck::cast_slice(&[block_size]));
 
         // Create global brightness accumulator buffer (for adaptive shadow boost - HDR+ paper Section 6)
-        // [0] = fixed-point sum (value * 65536), [1] = count
+        // [0] = fixed-point sum (value * 256, see tonemap.wgsl), [1] = count
         let brightness_accum_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("brightness_accum_buffer"),
             size: 8, // 2 x u32
@@ -2248,32 +2271,86 @@ impl BurstModeGpuPipeline {
         self.queue
             .write_buffer(&brightness_accum_buffer, 0, &[0u8; 8]);
 
-        // Step 1: Compute local luminance map (also accumulates global brightness)
-        let local_lum_bind_group = self.bind_group(
-            "local_lum_bind_group",
-            &self.local_lum_layout,
-            &[
-                &input_buffer,
-                &local_lum_buffer,
-                &local_lum_params_buffer,
-                &brightness_accum_buffer,
-            ],
-        );
+        // A binding of the image rows [row, row + rows) of an RGBA f32 buffer.
+        fn strip_binding(
+            buffer: &wgpu::Buffer,
+            row_bytes: u64,
+            row: u32,
+            rows: u32,
+        ) -> wgpu::BindingResource<'_> {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: u64::from(row) * row_bytes,
+                size: std::num::NonZeroU64::new(u64::from(rows) * row_bytes),
+            })
+        }
 
-        // Pass 1: Compute local luminance and accumulate global brightness
+        // Pass 1: compute the local luminance map (also accumulates global
+        // brightness), one strip of luminance rows at a time.
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("local_lum_encoder"),
             });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("local_lum_pass"),
-                timestamp_writes: None,
+        let mut strip_uniforms = Vec::with_capacity(strips.len());
+        for &(row, rows) in &strips {
+            let lum_row_offset = row / block_size;
+            let lum_row_end = (row + rows).div_ceil(block_size);
+            let local_lum_params = LocalLumParams {
+                width,
+                height,
+                block_size,
+                lum_width,
+                lum_height,
+                lum_row_offset,
+                lum_row_end,
+                _padding2: 0,
+            };
+            let local_lum_params_buffer = self.create_uniform_buffer(
+                "local_lum_params",
+                std::mem::size_of::<LocalLumParams>() as u64,
+            );
+            self.queue.write_buffer(
+                &local_lum_params_buffer,
+                0,
+                bytemuck::cast_slice(&[local_lum_params]),
+            );
+            let local_lum_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("local_lum_bind_group"),
+                layout: &self.local_lum_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: strip_binding(&input_buffer, row_bytes, row, rows),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: local_lum_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: local_lum_params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: brightness_accum_buffer.as_entire_binding(),
+                    },
+                ],
             });
-            pass.set_pipeline(&self.tonemap_local_lum);
-            pass.set_bind_group(0, Some(&local_lum_bind_group), &[]);
-            pass.dispatch_workgroups(lum_width.div_ceil(16), lum_height.div_ceil(16), 1);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("local_lum_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.tonemap_local_lum);
+                pass.set_bind_group(0, Some(&local_lum_bind_group), &[]);
+                pass.dispatch_workgroups(
+                    lum_width.div_ceil(16),
+                    (lum_row_end - lum_row_offset).div_ceil(16),
+                    1,
+                );
+            }
+            strip_uniforms.push(local_lum_params_buffer);
         }
 
         // Copy brightness accumulator to staging for readback
@@ -2285,6 +2362,7 @@ impl BurstModeGpuPipeline {
         });
         encoder.copy_buffer_to_buffer(&brightness_accum_buffer, 0, &brightness_staging, 0, 8);
         self.queue.submit(std::iter::once(encoder.finish()));
+        drop(strip_uniforms);
 
         // Read back global brightness to compute adaptive shadow_boost
         info!("Reading brightness accumulator from GPU");
@@ -2302,9 +2380,9 @@ impl BurstModeGpuPipeline {
         let count = brightness_vals[1] as f64;
         drop(brightness_data);
 
-        // Compute average brightness (convert from fixed-point)
+        // Compute average brightness (convert from the shader's fixed point)
         let avg_brightness = if count > 0.0 {
-            (sum_fixed / count / 65536.0) as f32
+            (sum_fixed / count / 256.0) as f32
         } else {
             0.5 // Fallback to mid-gray
         };
@@ -2321,56 +2399,87 @@ impl BurstModeGpuPipeline {
 
         info!(
             avg_brightness = avg_brightness,
+            input_is_linear,
             config_shadow_boost = config.shadow_boost,
             adaptive_shadow_boost = adaptive_shadow_boost,
             "Adaptive tone mapping (HDR+ Section 6)"
         );
 
-        // Update TonemapParams with adaptive shadow boost and brightness for adaptive gamma
-        let params = TonemapParams {
-            width,
-            height,
-            shadow_boost: adaptive_shadow_boost,
-            local_contrast: config.local_contrast,
-            highlight_compress: 0.5,
-            gamma: 2.2,
-            dither_strength: 1.0 / 255.0,
-            avg_brightness, // Pass to shader for adaptive gamma decision
-        };
-        self.queue
-            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&[params]));
-
-        // Step 2: Apply tone mapping with all 7 bindings
-        let tonemap_bind_group = self.bind_group(
-            "tonemap_bind_group",
-            &self.tonemap_layout,
-            &[
-                &input_buffer,
-                &output_buffer,
-                &local_lum_buffer,
-                &params_buffer,
-                &lum_width_buffer,
-                &lum_height_buffer,
-                &block_size_buffer,
-            ],
-        );
-
-        // Create new encoder for tonemap pass (previous encoder was submitted after local_lum)
+        // Pass 2: apply tone mapping strip by strip
         let mut tonemap_encoder =
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("tonemap_encoder"),
                 });
-
-        // Pass 2: Apply tone mapping
-        {
-            let mut pass = tonemap_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tonemap_pass"),
-                timestamp_writes: None,
+        let mut strip_uniforms = Vec::with_capacity(strips.len());
+        for &(row, rows) in &strips {
+            let params = TonemapParams {
+                width,
+                height,
+                shadow_boost: adaptive_shadow_boost,
+                local_contrast: config.local_contrast,
+                highlight_compress: 0.5,
+                gamma: 2.2,
+                dither_strength: 1.0 / 255.0,
+                avg_brightness,
+                row_offset: row,
+                strip_rows: rows,
+                // Linear input (the RAW pipeline) gets the camera ISP's own
+                // curve only. Shadow lifting, highlight compression and local
+                // contrast made burst photos hazy next to single photos.
+                isp_gamma: u32::from(input_is_linear),
+                _pad1: 0,
+            };
+            let params_buffer = self.create_uniform_buffer(
+                "tonemap_params",
+                std::mem::size_of::<TonemapParams>() as u64,
+            );
+            self.queue
+                .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&[params]));
+            let tonemap_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tonemap_bind_group"),
+                layout: &self.tonemap_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: strip_binding(&input_buffer, row_bytes, row, rows),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: strip_binding(&output_buffer, row_bytes, row, rows),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: local_lum_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: lum_width_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: lum_height_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: block_size_buffer.as_entire_binding(),
+                    },
+                ],
             });
-            pass.set_pipeline(&self.tonemap_apply);
-            pass.set_bind_group(0, Some(&tonemap_bind_group), &[]);
-            pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
+            {
+                let mut pass = tonemap_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tonemap_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.tonemap_apply);
+                pass.set_bind_group(0, Some(&tonemap_bind_group), &[]);
+                pass.dispatch_workgroups(width.div_ceil(16), rows.div_ceil(16), 1);
+            }
+            strip_uniforms.push(params_buffer);
         }
 
         // Read back result using pooled staging buffer
@@ -3020,7 +3129,7 @@ async fn process_burst_mode_bayer(
 
     // Step 7: Apply tone mapping (90% - 100%)
     let step_start = std::time::Instant::now();
-    let tonemapped = gpu.apply_tonemap_linear(&demosaiced, &config).await?;
+    let tonemapped = gpu.apply_tonemap_linear(&demosaiced, &config, true).await?;
     info!(
         elapsed_ms = step_start.elapsed().as_millis(),
         "Tone mapping complete"
@@ -3365,6 +3474,20 @@ pub async fn export_burst_frames_dng(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tonemap_strips_fit_the_storage_binding_limit() {
+        // 12 MP RGBA f32 on Adreno 630: 128 MiB limit, 64-byte alignment.
+        let row_bytes = 4032 * 16;
+        let rows = tonemap_strip_rows(3024, row_bytes, 128 << 20, 64).unwrap();
+        assert_eq!(rows % 16, 0);
+        assert!(u64::from(rows) * row_bytes <= 128 << 20);
+        assert!(u64::from(rows + 16) * row_bytes > 128 << 20);
+        // Small images fit in one strip.
+        assert_eq!(tonemap_strip_rows(100, 64 * 16, 128 << 20, 256).unwrap(), 100);
+        // Rows that cannot be bound at all are an error, not a crash.
+        assert!(tonemap_strip_rows(10, 1 << 30, 128 << 20, 64).is_err());
+    }
 
     #[tokio::test]
     async fn burst_output_uses_standard_shutter_names_without_overwriting() {
@@ -3711,7 +3834,7 @@ mod tests {
                     height: 8,
                 };
                 let result = gpu
-                    .apply_tonemap_linear(&frame, &BurstModeConfig::default())
+                    .apply_tonemap_linear(&frame, &BurstModeConfig::default(), true)
                     .await
                     .unwrap();
                 for pixel in result.data.as_chunks::<4>().0 {
