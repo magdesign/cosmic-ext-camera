@@ -41,6 +41,7 @@ pub mod burst;
 pub mod fft_gpu;
 mod gpu_helpers;
 pub mod params;
+pub mod raw_dump;
 
 use crate::backends::camera::types::{CameraFrame, PixelFormat};
 use crate::gpu::{self, wgpu};

@@ -2858,6 +2858,25 @@ async fn process_burst_mode_frames_with_atomic(
     let camera_metadata = config.camera_metadata.clone();
     let save_burst_raw_dng = config.save_burst_raw_dng;
 
+    // Developer aid: keep the exact RAW input for offline tuning with
+    // `camera process burst-mode <dir>` (CAMERA_BURST_DUMP=<parent dir>).
+    if let Some(parent) = std::env::var_os("CAMERA_BURST_DUMP")
+        && frames.first().is_some_and(|f| f.format.is_bayer())
+    {
+        let dir = PathBuf::from(parent).join(format!(
+            "burst_{}",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        ));
+        match crate::pipelines::photo::burst_mode::raw_dump::dump_frames(
+            &frames,
+            &dir,
+            config.camera_metadata.sensor_model.as_deref(),
+        ) {
+            Ok(()) => info!(dir = %dir.display(), "RAW burst dumped"),
+            Err(e) => warn!(error = %e, "Failed to dump RAW burst"),
+        }
+    }
+
     // Export raw burst frames as DNG if enabled (before processing)
     if save_burst_raw_dng {
         match export_burst_frames_dng(&frames, save_dir.clone(), &camera_metadata).await {

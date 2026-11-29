@@ -487,6 +487,13 @@ pub fn process_burst_mode(
         BurstModeConfig, SaveOutputParams, process_burst_mode as run_burst_mode, save_output,
     };
 
+    // A RAW dump directory (see burst_mode::raw_dump) runs the Bayer pipeline.
+    if let [dir] = input.as_slice()
+        && camera::pipelines::photo::burst_mode::raw_dump::is_dump_dir(dir)
+    {
+        return process_raw_dump(dir, output);
+    }
+
     // Collect all image paths from input (can be files or directories)
     let image_paths = collect_image_paths(&input)?;
 
@@ -573,6 +580,48 @@ pub fn process_burst_mode(
     println!();
     println!("Saved to: {}", output_path.display());
 
+    Ok(())
+}
+
+/// Run the Bayer burst pipeline on a RAW dump and save a JPEG.
+fn process_raw_dump(
+    dir: &Path,
+    output: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use camera::pipelines::photo::EncodingFormat;
+    use camera::pipelines::photo::burst_mode::{
+        BurstModeConfig, SaveOutputParams, process_burst_mode as run_burst_mode, raw_dump,
+        save_output,
+    };
+
+    let frames = raw_dump::load_frames(dir)?;
+    println!("Loaded {} RAW frames from {}", frames.len(), dir.display());
+    let output_dir = output.unwrap_or_else(|| dir.join("output"));
+    std::fs::create_dir_all(&output_dir)?;
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let result = rt.block_on(async {
+        let start = std::time::Instant::now();
+        let mut config = BurstModeConfig::default();
+        config.camera_metadata.sensor_model = raw_dump::sensor_model(dir);
+        let result = run_burst_mode(frames, config, None).await?;
+        println!("Processing time: {:.2}s", start.elapsed().as_secs_f64());
+        Ok::<_, String>(result)
+    })?;
+    let path = rt.block_on(save_output(
+        &result,
+        SaveOutputParams {
+            output_dir,
+            crop_rect: None,
+            encoding_format: EncodingFormat::Jpeg,
+            camera_metadata: CaptureMetadata {
+                camera_name: Some("Burst Mode CLI".to_string()),
+                ..Default::default()
+            },
+            filter: None,
+        },
+    ))?;
+    println!("Saved to: {}", path.display());
     Ok(())
 }
 
