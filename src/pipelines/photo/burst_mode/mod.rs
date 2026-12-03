@@ -43,6 +43,7 @@ mod gpu_helpers;
 pub mod params;
 pub mod raw_dump;
 pub mod lens_shading;
+pub mod local_tone_map;
 
 use crate::backends::camera::types::{CameraFrame, PixelFormat};
 use crate::gpu::{self, wgpu};
@@ -223,6 +224,8 @@ pub struct BurstModeConfig {
     /// Brightness gain for a RAW burst taken darker than the auto exposure:
     /// auto exposure over burst exposure (time times gain), 1.0 for none.
     pub exposure_gain: f32,
+    /// Local tone mapping of RAW bursts; None keeps the ISP curve alone.
+    pub local_tone_map: Option<local_tone_map::LocalToneMap>,
 }
 
 impl Default for BurstModeConfig {
@@ -239,6 +242,7 @@ impl Default for BurstModeConfig {
             encoding_format: super::EncodingFormat::Jpeg, // Default to JPEG
             camera_metadata: CaptureMetadata::default(),
             exposure_gain: 1.0,
+            local_tone_map: Some(local_tone_map::LocalToneMap::default()),
         }
     }
 }
@@ -3146,7 +3150,7 @@ async fn process_burst_mode_bayer(
     let step_start = std::time::Instant::now();
     let colour_gains = ref_planes.colour_gains;
     let ccm = ref_planes.colour_correction_matrix;
-    let demosaiced = gpu
+    let mut demosaiced = gpu
         .demosaic_bayer_planes_with_method(
             &merged_buffer,
             half_w,
@@ -3165,9 +3169,29 @@ async fn process_burst_mode_bayer(
     );
     report(0.90);
 
-    // Step 7: Apply tone mapping (90% - 100%)
+    // Step 7: Local tone mapping (CPU), then the ISP curve (90% - 100%).
+    // Local tone mapping brings the burst to display brightness itself, so
+    // the curve must not apply the exposure gain again.
     let step_start = std::time::Instant::now();
-    let tonemapped = gpu.apply_tonemap_linear(&demosaiced, &config, true).await?;
+    let mut curve_config = config.clone();
+    if let Some(ltm) = &config.local_tone_map {
+        local_tone_map::apply(
+            &mut demosaiced.data,
+            demosaiced.width as usize,
+            demosaiced.height as usize,
+            config.exposure_gain,
+            ltm,
+        );
+        curve_config.exposure_gain = 1.0;
+        info!(
+            elapsed_ms = step_start.elapsed().as_millis(),
+            exposure_gain = config.exposure_gain,
+            "Local tone mapping complete"
+        );
+    }
+    let tonemapped = gpu
+        .apply_tonemap_linear(&demosaiced, &curve_config, true)
+        .await?;
     info!(
         elapsed_ms = step_start.elapsed().as_millis(),
         "Tone mapping complete"
