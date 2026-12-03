@@ -604,6 +604,7 @@ fn process_raw_dump(
         let start = std::time::Instant::now();
         let mut config = BurstModeConfig::default();
         config.camera_metadata.sensor_model = raw_dump::sensor_model(dir);
+        config.exposure_gain = raw_dump::exposure_gain(dir);
         let result = run_burst_mode(frames, config, None).await?;
         println!("Processing time: {:.2}s", start.elapsed().as_secs_f64());
         Ok::<_, String>(result)

@@ -118,17 +118,22 @@ fn describe(frame: &CameraFrame) -> Result<String, String> {
 }
 
 /// Write `frames` into `dir` (created if needed), with the sensor model
-/// (device tree compatible, e.g. "sony,imx363") in `info.txt`.
+/// (device tree compatible, e.g. "sony,imx363") and the exposure gain of a
+/// burst taken darker than the auto exposure in `info.txt`.
 pub fn dump_frames(
     frames: &[Arc<CameraFrame>],
     dir: &Path,
     sensor_model: Option<&str>,
+    exposure_gain: f32,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {dir:?}: {e}"))?;
+    let mut info = String::new();
     if let Some(model) = sensor_model {
-        std::fs::write(dir.join("info.txt"), format!("sensor_model={model}\n"))
-            .map_err(|e| format!("Failed to write info.txt: {e}"))?;
+        info.push_str(&format!("sensor_model={model}\n"));
     }
+    info.push_str(&format!("exposure_gain={exposure_gain}\n"));
+    std::fs::write(dir.join("info.txt"), info)
+        .map_err(|e| format!("Failed to write info.txt: {e}"))?;
     for (i, frame) in frames.iter().enumerate() {
         let text = describe(frame)?;
         let base = dir.join(format!("frame_{i:03}"));
@@ -145,6 +150,18 @@ pub fn sensor_model(dir: &Path) -> Option<String> {
         .ok()?
         .lines()
         .find_map(|l| l.strip_prefix("sensor_model=").map(str::to_owned))
+}
+
+/// Exposure gain recorded with a dump; 1.0 for dumps without one.
+pub fn exposure_gain(dir: &Path) -> f32 {
+    std::fs::read_to_string(dir.join("info.txt"))
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find_map(|l| l.strip_prefix("exposure_gain=")?.parse::<f32>().ok())
+        })
+        .filter(|gain| gain.is_finite() && *gain >= 1.0)
+        .unwrap_or(1.0)
 }
 
 /// Whether `dir` looks like a raw dump.
@@ -257,9 +274,10 @@ mod tests {
             sensor_timestamp_ns: None,
             libcamera_metadata: Some(meta.clone()),
         };
-        dump_frames(&[Arc::new(frame)], &dir, Some("sony,imx363")).unwrap();
+        dump_frames(&[Arc::new(frame)], &dir, Some("sony,imx363"), 2.5).unwrap();
         assert!(is_dump_dir(&dir));
         assert_eq!(sensor_model(&dir).as_deref(), Some("sony,imx363"));
+        assert_eq!(exposure_gain(&dir), 2.5);
         let loaded = load_frames(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(loaded.len(), 1);

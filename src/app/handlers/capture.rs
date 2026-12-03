@@ -2880,6 +2880,7 @@ async fn process_burst_mode_frames_with_atomic(
             &frames,
             &dir,
             config.camera_metadata.sensor_model.as_deref(),
+            config.exposure_gain,
         ) {
             Ok(()) => info!(dir = %dir.display(), "RAW burst dumped"),
             Err(e) => warn!(error = %e, "Failed to dump RAW burst"),
