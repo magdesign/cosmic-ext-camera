@@ -36,8 +36,15 @@ const BURST_MODE_SUCCESS_DISPLAY_MS: u64 = 2000;
 /// Delay in ms before resetting burst mode state after an error
 const BURST_MODE_ERROR_DISPLAY_MS: u64 = 3000;
 
-/// Stops below the auto exposure that HDR+ bursts are taken at.
+/// Most stops below the auto exposure that HDR+ bursts are taken at.
 const BURST_UNDEREXPOSURE_EV: f32 = 1.5;
+
+/// Fractions of clipped viewfinder pixels at which a burst is taken at the
+/// auto exposure, and at the full `BURST_UNDEREXPOSURE_EV` below it.
+const BURST_CLIP_FRACTION_NONE: f32 = 0.0005;
+const BURST_CLIP_FRACTION_FULL: f32 = 0.02;
+/// 8-bit level from which a viewfinder pixel counts as clipped.
+const BURST_CLIP_LEVEL: u8 = 250;
 
 /// How long a burst waits for the sensor to report its darker exposure
 /// before it takes frames as they come.
@@ -685,6 +692,13 @@ impl AppModel {
             // Take the burst darker than the auto exposure, so that
             // highlights stay below the sensor's clip level. The merge
             // averages the extra noise away and brings the brightness back.
+            // Only as far as the highlights call for: a darker burst costs
+            // shadow noise that the merge then only wins back. The first RAW
+            // frame decides; clipped viewfinder pixels are the fallback, but
+            // they overstate it (white balance and curve clip before the
+            // sensor does).
+            let clipped = self.current_frame.as_deref().and_then(clipped_fraction);
+            let fallback_ev = clipped.map_or(BURST_UNDEREXPOSURE_EV, burst_underexposure_ev);
             let auto_exposure = self
                 .current_frame
                 .as_ref()
@@ -696,28 +710,24 @@ impl AppModel {
                     })
                 })
                 .filter(|exposure| exposure.exposure_us > 0 && exposure.analogue_gain > 0.0);
-            let burst_exposure =
-                auto_exposure.map(|exposure| exposure.darker_by(BURST_UNDEREXPOSURE_EV));
             self.burst_mode.auto_exposure = auto_exposure;
             let exposure_control = Arc::clone(&self.exposure_control);
-            if let Some(exposure) = burst_exposure {
-                exposure_control.set_manual(exposure);
-            }
             info!(
                 frame_count,
+                ?clipped,
+                fallback_ev,
                 ?auto_exposure,
-                ?burst_exposure,
                 "Starting burst mode capture - raw frames from raw stream (multistream)"
             );
 
             return Task::perform(
                 async move {
-                    let result = capture_raw_burst(
-                        &still_capture,
-                        frame_count,
-                        auto_exposure.zip(burst_exposure),
-                    )
-                    .await;
+                    let darker = auto_exposure.map(|auto| BurstDarkening {
+                        auto,
+                        fallback_ev,
+                        control: &exposure_control,
+                    });
+                    let result = capture_raw_burst(&still_capture, frame_count, darker).await;
                     exposure_control.restore_auto();
                     result
                 },
@@ -3057,6 +3067,102 @@ fn burst_exposure_gain(
     if gain.is_finite() { gain.clamp(1.0, 8.0) } else { 1.0 }
 }
 
+/// Fraction of pixels of a processed RGB viewfinder frame with a colour
+/// channel at or above `BURST_CLIP_LEVEL`, on a sparse grid. None for other
+/// formats.
+fn clipped_fraction(frame: &crate::backends::camera::types::CameraFrame) -> Option<f32> {
+    use crate::backends::camera::types::PixelFormat;
+    let (bytes_per_pixel, colour) = match frame.format {
+        PixelFormat::RGBA | PixelFormat::BGRA => (4usize, 0..3),
+        PixelFormat::ABGR => (4, 1..4),
+        PixelFormat::RGB24 => (3, 0..3),
+        _ => return None,
+    };
+    let data: &[u8] = &frame.data;
+    let stride = frame.stride as usize;
+    let (mut clipped, mut count) = (0u32, 0u32);
+    for row in (0..frame.height as usize).step_by(4) {
+        for col in (0..frame.width as usize).step_by(4) {
+            let o = row * stride + col * bytes_per_pixel;
+            let Some(px) = data.get(o..o + bytes_per_pixel) else {
+                continue;
+            };
+            count += 1;
+            if px[colour.clone()].iter().any(|&c| c >= BURST_CLIP_LEVEL) {
+                clipped += 1;
+            }
+        }
+    }
+    (count > 0).then(|| clipped as f32 / count as f32)
+}
+
+/// Stops to take a burst below the auto exposure for a fraction of clipped
+/// viewfinder pixels: none below `BURST_CLIP_FRACTION_NONE`, all of
+/// `BURST_UNDEREXPOSURE_EV` from `BURST_CLIP_FRACTION_FULL`, logarithmic in
+/// between.
+fn burst_underexposure_ev(clipped: f32) -> f32 {
+    if !(clipped > BURST_CLIP_FRACTION_NONE) {
+        return 0.0;
+    }
+    let t = (clipped / BURST_CLIP_FRACTION_NONE).ln()
+        / (BURST_CLIP_FRACTION_FULL / BURST_CLIP_FRACTION_NONE).ln();
+    BURST_UNDEREXPOSURE_EV * t.min(1.0)
+}
+
+/// Fraction of white above black that the brightest RAW samples of a burst
+/// may reach at the burst exposure, leaving room for movement between frames.
+const BURST_RAW_HIGHLIGHT_TARGET: f32 = 0.8;
+
+/// Highlights of a CSI-2 packed RAW frame from the most significant bytes on
+/// a sparse grid: the 99.9th percentile as a fraction of white above black,
+/// and the fraction of samples at the clip level. None for other layouts.
+fn raw_highlights(frame: &crate::backends::camera::types::CameraFrame) -> Option<(f32, f32)> {
+    use crate::backends::camera::types::RawLayout;
+    let meta = frame.libcamera_metadata.as_ref()?;
+    let (group, pixels) = match meta.raw_layout? {
+        RawLayout::Csi2 { bits: 10 } => (5usize, 4usize),
+        RawLayout::Csi2 { bits: 12 } => (3, 2),
+        _ => return None,
+    };
+    let black = meta.sensor_black_levels.map_or(0.0, |levels| levels[0]) * 255.0;
+    let data: &[u8] = &frame.data;
+    let stride = frame.stride as usize;
+    let groups = frame.width as usize / pixels;
+    let mut histogram = [0u32; 256];
+    for row in (0..frame.height as usize).step_by(3) {
+        for g in (0..groups).step_by(2) {
+            let o = row * stride + g * group;
+            if let Some(msbs) = data.get(o..o + pixels) {
+                msbs.iter().for_each(|&v| histogram[v as usize] += 1);
+            }
+        }
+    }
+    let total: u32 = histogram.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let clipped = histogram[BURST_CLIP_LEVEL as usize..].iter().sum::<u32>() as f32 / total as f32;
+    let mut above = 0u32;
+    let p999 = (0..256)
+        .rev()
+        .find(|&v| {
+            above += histogram[v];
+            above as f32 > total as f32 * 0.001
+        })
+        .unwrap_or(0) as f32;
+    let level = ((p999 - black) / (255.0 - black)).clamp(0.0, 1.0);
+    Some((level, clipped))
+}
+
+/// Stops to take a burst below the auto exposure from the highlights of a
+/// RAW frame at the auto exposure (see `raw_highlights`): enough to bring the
+/// 99.9th percentile to `BURST_RAW_HIGHLIGHT_TARGET`, and more where samples
+/// clip, since how far beyond white they go is unknown.
+fn burst_underexposure_from_raw(level: f32, clipped: f32) -> f32 {
+    let fit = (level / BURST_RAW_HIGHLIGHT_TARGET).log2().clamp(0.0, BURST_UNDEREXPOSURE_EV);
+    fit.max(burst_underexposure_ev(clipped))
+}
+
 /// Mean level above black of a CSI-2 packed RAW frame, from the most
 /// significant bytes on a sparse grid (8-bit scale). None for other layouts.
 fn raw_brightness(frame: &crate::backends::camera::types::CameraFrame) -> Option<f32> {
@@ -3083,20 +3189,40 @@ fn raw_brightness(frame: &crate::backends::camera::types::CameraFrame) -> Option
     (count > 0).then(|| sum as f32 / count as f32 - black)
 }
 
-/// Take `frame_count` RAW frames from the RAW stream. With a burst exposure
-/// (auto, burst), frames still taken at the auto exposure are skipped, for
-/// at most `BURST_EXPOSURE_SETTLE`. A frame counts once its metadata reports
+/// How a RAW burst is taken darker than the auto exposure.
+struct BurstDarkening<'a> {
+    auto: crate::backends::camera::exposure::ManualExposure,
+    /// Stops below `auto` when the first RAW frame tells nothing.
+    fallback_ev: f32,
+    control: &'a crate::backends::camera::exposure::ExposureControl,
+}
+
+/// Take `frame_count` RAW frames from the RAW stream. With `darker`, the
+/// first frame, still at the auto exposure, chooses the burst exposure (see
+/// `burst_underexposure_from_raw`), and frames still taken at the auto
+/// exposure are skipped, for at most `BURST_EXPOSURE_SETTLE`. A frame counts once its metadata reports
 /// the burst exposure and its RAW brightness has dropped too, in case the
 /// metadata runs ahead of the sensor (libcamera's software ISP reported the
 /// requested instead of the applied exposure, three frames early on the IMX363).
 async fn capture_raw_burst(
     still_capture: &Arc<crate::backends::camera::still_capture::StillCapture>,
     frame_count: usize,
-    exposures: Option<(
-        crate::backends::camera::exposure::ManualExposure,
-        crate::backends::camera::exposure::ManualExposure,
-    )>,
+    darker: Option<BurstDarkening<'_>>,
 ) -> Result<Vec<Arc<crate::backends::camera::types::CameraFrame>>, String> {
+    let mut exposures = None;
+    if let Some(darker) = darker {
+        let first = wait_for_still_frame(still_capture.request(), std::time::Duration::from_secs(2))
+            .await
+            .ok_or("Failed to capture raw frame: timeout waiting for raw stream")?;
+        let highlights = raw_highlights(&first);
+        let ev = highlights.map_or(darker.fallback_ev, |(level, clipped)| {
+            burst_underexposure_from_raw(level, clipped)
+        });
+        let target = darker.auto.darker_by(ev);
+        darker.control.set_manual(target);
+        info!(?highlights, ev, auto = ?darker.auto, ?target, "RAW burst exposure chosen");
+        exposures = Some((darker.auto, target));
+    }
     let mut frames = Vec::with_capacity(frame_count);
     let settle_deadline = std::time::Instant::now() + BURST_EXPOSURE_SETTLE;
     let mut skipped = 0usize;
@@ -3177,6 +3303,31 @@ pub(super) async fn wait_for_still_frame(
 #[cfg(test)]
 mod tests {
     use super::capture_with_preview_fallback;
+
+    #[test]
+    fn burst_underexposure_fits_raw_highlights() {
+        use super::{BURST_UNDEREXPOSURE_EV, burst_underexposure_from_raw};
+        // Headroom left: no darkening.
+        assert_eq!(burst_underexposure_from_raw(0.6, 0.0), 0.0);
+        // One stop over the target.
+        assert!((burst_underexposure_from_raw(1.0, 0.0) - 1.25f32.log2()).abs() < 1e-4);
+        // Clipped areas: at least what their size calls for.
+        assert_eq!(burst_underexposure_from_raw(1.0, 0.05), BURST_UNDEREXPOSURE_EV);
+        assert_eq!(burst_underexposure_from_raw(f32::NAN, 0.0), 0.0);
+    }
+
+    #[test]
+    fn burst_underexposure_follows_clipping() {
+        use super::{BURST_UNDEREXPOSURE_EV, burst_underexposure_ev};
+        assert_eq!(burst_underexposure_ev(0.0), 0.0);
+        assert_eq!(burst_underexposure_ev(0.0004), 0.0);
+        assert_eq!(burst_underexposure_ev(f32::NAN), 0.0);
+        assert_eq!(burst_underexposure_ev(0.02), BURST_UNDEREXPOSURE_EV);
+        assert_eq!(burst_underexposure_ev(0.5), BURST_UNDEREXPOSURE_EV);
+        let mid = burst_underexposure_ev(0.004);
+        assert!(mid > 0.5 && mid < 1.0, "{mid}");
+        assert!(burst_underexposure_ev(0.001) < mid);
+    }
     use crate::backends::camera::types::SensorRotation;
     use std::cell::Cell;
     use std::sync::Arc;
