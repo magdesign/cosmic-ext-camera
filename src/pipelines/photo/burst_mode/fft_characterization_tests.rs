@@ -113,7 +113,7 @@ fn nonconstant_fft_native_exact_characterization() {
                 for repeat in 0..2 {
                     let buffer = gpu
                         .fft_pipeline
-                        .merge_gpu_to_buffer(&reference, frames, width, height, 0.025, 1.0)
+                        .merge_gpu_to_buffer(&reference, frames, width, height, 0.025, crate::pipelines::photo::burst_mode::noise_model::NoiseModel { shot: 0.0, read: 0.025 }, 1.0)
                         .await
                         .unwrap();
                     let linear = gpu

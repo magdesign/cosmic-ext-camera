@@ -44,6 +44,7 @@ pub mod params;
 pub mod raw_dump;
 pub mod lens_shading;
 pub mod defect_pixels;
+pub mod noise_model;
 pub mod local_tone_map;
 
 use crate::backends::camera::types::{CameraFrame, PixelFormat};
@@ -2968,7 +2969,13 @@ impl BurstModeGpuPipeline {
         let noise_sd = self
             .estimate_noise_gpu(&reference_u8, width, height)
             .await?;
-        info!(noise_sd, "Bayer noise estimation complete");
+        let noise = noise_model::measure(&ref_planes.data, width as usize, height as usize);
+        info!(
+            noise_sd,
+            shot_noise = noise.shot,
+            read_noise = noise.read,
+            "Bayer noise estimation complete"
+        );
 
         let merged_buffer = self
             .fft_pipeline
@@ -2978,6 +2985,7 @@ impl BurstModeGpuPipeline {
                 width,
                 height,
                 noise_sd,
+                noise,
                 config.robustness,
             )
             .await?;

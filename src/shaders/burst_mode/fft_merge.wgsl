@@ -21,12 +21,12 @@ const TILE_SIZE_F: f32 = 16.0;
 struct MergeParams {
     width: u32,
     height: u32,
-    noise_sd: f32,           // Noise standard deviation
+    shot_noise: f32,         // Noise variance per unit of signal
     robustness: f32,         // Robustness parameter
     n_tiles_x: u32,
     n_tiles_y: u32,
     frame_count: u32,        // Total frames for normalization
-    read_noise: f32,         // Read noise estimate
+    read_noise: f32,         // Read noise SD (units of the data)
     max_motion_norm: f32,    // Maximum motion norm factor
     tile_offset_x: i32,      // Tile offset for 4-pass processing (pixels)
     tile_offset_y: i32,      // Tile offset for 4-pass processing (pixels)
@@ -647,9 +647,8 @@ fn merge_tile(
     let highlights_norm = highlights_norm_texture[tile_idx];
 
     // Per-channel noise VARIANCE for Wiener filter (HDR+ equation 7: cσ²)
-    // rms_texture now contains variance (σ²), not SD
-    // read_noise is SD, so square it to get variance
-    let noise_var = rms + vec4<f32>(params.read_noise * params.read_noise);
+    // rms_texture holds the variance of the tile, read noise included
+    let noise_var = rms;
     // HDR+ paper Section 5: c includes "factor of 2 for difference of two tiles"
     // Var(T0-Tz) = Var(T0) + Var(Tz) = 2σ²
     let noise_norm = noise_var * TILE_SIZE_F * TILE_SIZE_F * 2.0 * params.robustness;
@@ -887,10 +886,10 @@ fn calculate_rms(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A = shot noise coefficient (typical range 0.0005-0.002 for normalized [0,1] data)
     // B = read noise variance (from params.read_noise²)
     //
-    // Shot noise coefficient A relates to sensor gain:
-    // - For normalized data, A ≈ 1/full_well_capacity * gain
-    // - Typical digital cameras: A ~ 0.001 at base ISO
-    let shot_noise_coeff = 0.001;
+    // Both terms are measured on the reference frame (noise_model.rs), in
+    // the units of the data: a fixed guess lets misaligned structure pass
+    // as noise, and the merge averages it in as ghosts.
+    let shot_noise_coeff = params.shot_noise;
     let read_noise_var = params.read_noise * params.read_noise;
 
     // Per-channel noise VARIANCE from affine model

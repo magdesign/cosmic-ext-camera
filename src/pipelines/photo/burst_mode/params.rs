@@ -133,11 +133,13 @@ pub struct CAEstimateParams {
 pub struct MergeParams {
     pub width: u32,
     pub height: u32,
-    pub noise_sd: f32,
+    /// Shot noise coefficient: noise variance per unit of signal
+    pub shot_noise: f32,
     pub robustness: f32,
     pub n_tiles_x: u32,
     pub n_tiles_y: u32,
     pub frame_count: u32,
+    /// Read noise standard deviation, in the units of the merged data
     pub read_noise: f32,
     pub max_motion_norm: f32,
     pub tile_offset_x: i32,

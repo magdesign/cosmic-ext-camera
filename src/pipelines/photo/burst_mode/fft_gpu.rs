@@ -15,6 +15,14 @@
 //! 4. Normalize output by frame count
 
 use super::GpuAlignedFrame;
+use crate::pipelines::photo::burst_mode::noise_model::NoiseModel;
+
+/// Noise multiple in the Wiener merge weight |D|² / (|D|² + c·σ²) (HDR+
+/// Section 5): differences between frames up to a few noise levels are
+/// merged, larger ones (misaligned or moved structure) keep the reference.
+/// With the measured noise a smaller value leaves visible grain, a larger
+/// one lets ghosts in.
+const WIENER_NOISE_SCALE: f32 = 8.0;
 use crate::gpu::wgpu;
 use std::sync::Arc;
 use tracing::{debug, info};
@@ -723,6 +731,11 @@ impl FftMergePipeline {
         robustness: f32,
     ) -> Result<Vec<u8>, String> {
         let reference = super::u8_to_f32_normalized(reference);
+        // 8-bit frames: one noise level measured on the whole frame.
+        let noise = NoiseModel {
+            shot: 0.0,
+            read: noise_sd / 255.0,
+        };
         let output_buffer = self
             .merge_resident(
                 &reference,
@@ -730,6 +743,7 @@ impl FftMergePipeline {
                 width,
                 height,
                 noise_sd,
+                noise,
                 robustness,
                 false,
             )
@@ -803,6 +817,7 @@ impl FftMergePipeline {
         width: u32,
         height: u32,
         noise_sd: f32,
+        noise: NoiseModel,
         robustness: f32,
     ) -> Result<wgpu::Buffer, String> {
         self.merge_resident(
@@ -811,6 +826,7 @@ impl FftMergePipeline {
             width,
             height,
             noise_sd,
+            noise,
             robustness,
             true,
         )
@@ -824,6 +840,7 @@ impl FftMergePipeline {
         width: u32,
         height: u32,
         noise_sd: f32,
+        noise: NoiseModel,
         robustness: f32,
         preserve_linear: bool,
     ) -> Result<wgpu::Buffer, String> {
@@ -849,6 +866,8 @@ impl FftMergePipeline {
             width,
             height,
             noise_sd,
+            shot_noise = noise.shot,
+            read_noise = noise.read,
             base_robustness = robustness,
             resolution_scale,
             scaled_robustness,
@@ -971,20 +990,16 @@ impl FftMergePipeline {
         let frame_count = aligned_frames.len() as u32 + 1;
         let robustness_rev = 0.5 * (26.5 - scaled_robustness);
         let max_motion_norm = 1.0f32.max((1.3f32).powf(11.0 - robustness_rev));
-        // Fix: ensure inner value is positive to avoid NaN from negative base with fractional exponent
-        // With robustness=1.0, robustness_rev=12.75, so (-12.75+10.0)=-2.75 would cause NaN
-        let read_noise_inner = (-robustness_rev + 10.0).max(0.01);
-        let read_noise = (2.0f32).powf(read_noise_inner.powf(1.6));
 
         let base_params = MergeParams {
             width,
             height,
-            noise_sd,
-            robustness: scaled_robustness,
+            shot_noise: noise.shot,
+            robustness: WIENER_NOISE_SCALE * scaled_robustness,
             n_tiles_x,
             n_tiles_y,
             frame_count,
-            read_noise,
+            read_noise: noise.read,
             max_motion_norm,
             tile_offset_x: 0,
             tile_offset_y: 0,
@@ -1330,7 +1345,7 @@ mod resident_bayer_gpu_tests {
             let data: Vec<f32> = (0..32 * 32).flat_map(|_| [-0.1, 1.4, 0.3, 1.8]).collect();
             let buffer = gpu
                 .fft_pipeline
-                .merge_gpu_to_buffer(&data, &[], 32, 32, 0.001, 1.0)
+                .merge_gpu_to_buffer(&data, &[], 32, 32, 0.001, crate::pipelines::photo::burst_mode::noise_model::NoiseModel { shot: 0.0, read: 0.001 }, 1.0)
                 .await
                 .unwrap();
             let merged = gpu.read_buffer::<f32>(&buffer, data.len()).await.unwrap();
