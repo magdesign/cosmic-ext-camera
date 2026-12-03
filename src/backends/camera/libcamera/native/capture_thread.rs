@@ -31,6 +31,8 @@ const CAPTURE_COPY_POOL_CACHE_CAPACITY: usize =
 pub(crate) struct CaptureThreadParams {
     pub(crate) zoom: Arc<crate::backends::camera::zoom::ZoomControl>,
     pub(crate) focus: Arc<crate::backends::camera::focus::FocusControl>,
+    /// Manual exposure override for HDR+ bursts
+    pub(crate) exposure: Arc<crate::backends::camera::exposure::ExposureControl>,
     pub(crate) camera_id: String,
     pub(crate) preview_metrics: Arc<PreviewMetrics>,
     pub(crate) preview_width: u32,
@@ -362,11 +364,13 @@ fn requeue_request(
     stop_flag: &AtomicBool,
     zoom: &crate::backends::camera::zoom::ZoomControl,
     focus: &crate::backends::camera::focus::FocusControl,
+    exposure: &crate::backends::camera::exposure::ExposureControl,
     scaler_crop: &mut NativeScalerCrop,
 ) {
     // Request::reuse clears controls. Reapply even when resetting to 1x.
     scaler_crop.apply(req.controls_mut(), zoom);
     apply_focus_trigger(req.controls_mut(), focus);
+    apply_exposure(req.controls_mut(), exposure);
     if let Err((_, e)) = cam.queue_request(req)
         && !stop_flag.load(Ordering::Acquire)
     {
@@ -383,6 +387,32 @@ fn apply_focus_trigger(
     if focus.take_scan_request() {
         let _ = controls.set(libcamera::controls::AfTrigger::Start);
         debug!("Autofocus scan triggered");
+    }
+}
+
+/// Put the HDR+ burst exposure override on a request: a manual exposure
+/// time and gain while it is set, automatic exposure once afterwards.
+fn apply_exposure(
+    controls: &mut libcamera::control::ControlList,
+    exposure: &crate::backends::camera::exposure::ExposureControl,
+) {
+    use crate::backends::camera::exposure::ExposureRequest;
+    use libcamera::controls::{AnalogueGain, AnalogueGainMode, ExposureTime, ExposureTimeMode};
+    match exposure.take_request() {
+        None => {}
+        Some(ExposureRequest::Manual(manual)) => {
+            let _ = controls.set(ExposureTimeMode::Manual);
+            let _ = controls.set(AnalogueGainMode::Manual);
+            let _ = controls.set(ExposureTime(
+                i32::try_from(manual.exposure_us).unwrap_or(i32::MAX),
+            ));
+            let _ = controls.set(AnalogueGain(manual.analogue_gain));
+        }
+        Some(ExposureRequest::Auto) => {
+            let _ = controls.set(ExposureTimeMode::Auto);
+            let _ = controls.set(AnalogueGainMode::Auto);
+            debug!("Automatic exposure restored");
+        }
     }
 }
 
@@ -795,6 +825,7 @@ fn capture_thread_setup_and_run(
     for mut req in requests {
         scaler_crop.apply(req.controls_mut(), &params.zoom);
         apply_focus_trigger(req.controls_mut(), &params.focus);
+        apply_exposure(req.controls_mut(), &params.exposure);
         if let Err((_, e)) = active_cam.queue_request(req) {
             error!(error = %e, "Failed to queue initial request");
         }
@@ -1168,6 +1199,7 @@ fn run_capture_loop(
                 &params.stop_flag,
                 &params.zoom,
                 &params.focus,
+                &params.exposure,
                 scaler_crop,
             );
             continue;
@@ -1223,6 +1255,7 @@ fn run_capture_loop(
                         &params.stop_flag,
                         &params.zoom,
                         &params.focus,
+                        &params.exposure,
                         scaler_crop,
                     );
                     continue;
@@ -1296,6 +1329,7 @@ fn run_capture_loop(
                                     &params.stop_flag,
                                     &params.zoom,
                                     &params.focus,
+                                    &params.exposure,
                                     scaler_crop,
                                 );
                                 continue;
@@ -1394,6 +1428,7 @@ fn run_capture_loop(
             &params.stop_flag,
             &params.zoom,
             &params.focus,
+            &params.exposure,
             scaler_crop,
         );
     }
@@ -2119,6 +2154,7 @@ mod tests {
         super::CaptureThreadParams {
             zoom: Default::default(),
             focus: Default::default(),
+            exposure: Default::default(),
             camera_id: "native-dispatch-metrics-test".into(),
             preview_metrics,
             preview_width: 2,

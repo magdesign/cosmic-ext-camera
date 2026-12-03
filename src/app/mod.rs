@@ -568,6 +568,7 @@ impl cosmic::Application for AppModel {
             zoom_level: 1.0,
             zoom_control: Default::default(),
             focus_control: Default::default(),
+            exposure_control: Default::default(),
             zoom_animation: None,
             preview_fit_to_view: initial_preview_fit,
             fit_animation: None,
@@ -1011,6 +1012,7 @@ impl cosmic::Application for AppModel {
         let still_capture = Arc::clone(&self.still_capture);
         let zoom_control = Arc::clone(&self.zoom_control);
         let focus_control = Arc::clone(&self.focus_control);
+        let exposure_control = Arc::clone(&self.exposure_control);
         // Create a unique ID based on format properties to trigger restart when format changes
         let format_id = current_format
             .as_ref()
@@ -1186,6 +1188,7 @@ impl cosmic::Application for AppModel {
                                         recording_sender: rec_sender,
                                         zoom: Arc::clone(&zoom_control),
                                         focus: Arc::clone(&focus_control),
+                                        exposure: Arc::clone(&exposure_control),
 
                                         cancel_flag: Arc::clone(&cancel_flag),
                                     },

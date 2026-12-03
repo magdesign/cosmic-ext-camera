@@ -30,7 +30,10 @@ struct TonemapParams {
     // ISP's own output curve, x^(1/gamma), so a burst photo has the same tones
     // as a single photo developed by libcamera's software ISP.
     isp_gamma: u32,
-    _pad1: u32,
+    // RAW bursts are taken darker than the auto exposure to keep highlights:
+    // auto over burst exposure. Brightens the linear image back to the auto
+    // exposure; what exceeds white then rolls off instead of clipping.
+    exposure_gain: f32,
 }
 
 // Input merged frame (RGBA f32, linear)
@@ -227,6 +230,24 @@ fn soft_clip(x: f32) -> f32 {
 }
 
 // Linear to sRGB gamma conversion
+// Linear level where the highlight shoulder of a darker RAW burst starts.
+const SHOULDER_KNEE: f32 = 0.6;
+
+// Brighten by `gain` and compress [knee, gain] into [knee, 1]: identity
+// below the knee, slope 1 at the knee, white of the darker exposure (gain)
+// maps to 1. Extended Reinhard on the part above the knee.
+fn exposure_shoulder(x: vec3<f32>, gain: f32) -> vec3<f32> {
+    let y = max(x, vec3(0.0)) * gain;
+    if (gain <= 1.0) {
+        return y;
+    }
+    let span = 1.0 - SHOULDER_KNEE;
+    let t = max(y - vec3(SHOULDER_KNEE), vec3(0.0)) / span;
+    let tw = (gain - SHOULDER_KNEE) / span;
+    let rolled = vec3(SHOULDER_KNEE) + span * t * (vec3(1.0) + t / (tw * tw)) / (vec3(1.0) + t);
+    return select(y, rolled, y > vec3(SHOULDER_KNEE));
+}
+
 fn linear_to_srgb(x: f32) -> f32 {
     if (x <= 0.0031308) {
         return x * 12.92;
@@ -253,7 +274,8 @@ fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (params.isp_gamma != 0u) {
         // Same order as libcamera's software ISP: clip after CCM, then gamma.
-        var isp = pow(clamp(rgb, vec3(0.0), vec3(1.0)), vec3(1.0 / params.gamma));
+        let exposed = exposure_shoulder(rgb, params.exposure_gain);
+        var isp = pow(clamp(exposed, vec3(0.0), vec3(1.0)), vec3(1.0 / params.gamma));
         if (params.dither_strength > 0.0) {
             isp += vec3(triangular_dither(x, y, 0u), triangular_dither(x, y, 1u),
                         triangular_dither(x, y, 2u)) * params.dither_strength;

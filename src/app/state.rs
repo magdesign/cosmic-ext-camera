@@ -409,6 +409,9 @@ pub struct BurstModeState {
     /// Frames come from the RAW stream as still captures; viewfinder frames
     /// arriving meanwhile must not start a second (preview-size) burst.
     pub(crate) raw_source: bool,
+    /// Auto exposure when the burst started; RAW bursts are taken darker
+    /// and the merge is brightened by the ratio.
+    pub(crate) auto_exposure: Option<crate::backends::camera::exposure::ManualExposure>,
     /// Shared atomic for processing progress updates (progress * 1000 for 0.1% precision)
     /// Only present during Processing stage
     progress_atomic: Option<Arc<std::sync::atomic::AtomicU32>>,
@@ -511,6 +514,7 @@ impl BurstModeState {
     pub fn start_capture(&mut self, target_frame_count: usize) {
         self.frame_buffer.clear();
         self.raw_source = false;
+        self.auto_exposure = None;
         self.stage = BurstModeStage::Capturing;
         self.processing_progress = 0.0;
         self.target_frame_count = target_frame_count;
@@ -610,6 +614,7 @@ impl Default for BurstModeState {
             demosaic_method: crate::shaders::DemosaicMethod::default(),
             capture_zoom: 1.0,
             raw_source: false,
+            auto_exposure: None,
             progress_atomic: None,
             result_rx: None,
         }
@@ -816,6 +821,8 @@ pub struct AppModel {
     pub(crate) zoom_control: Arc<crate::backends::camera::zoom::ZoomControl>,
     /// Autofocus scan requests to the capture thread
     pub(crate) focus_control: Arc<crate::backends::camera::focus::FocusControl>,
+    /// Manual exposure override for HDR+ bursts
+    pub(crate) exposure_control: Arc<crate::backends::camera::exposure::ExposureControl>,
     /// In-flight zoom transition, or `None` when settled on `zoom_level`.
     /// Set by the zoom-reset button; pinch / step zoom set `zoom_level`
     /// directly and clear this so they remain real-time.

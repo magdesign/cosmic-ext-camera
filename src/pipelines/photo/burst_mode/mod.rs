@@ -220,6 +220,9 @@ pub struct BurstModeConfig {
     pub encoding_format: super::EncodingFormat,
     /// Camera metadata for DNG encoding
     pub camera_metadata: CaptureMetadata,
+    /// Brightness gain for a RAW burst taken darker than the auto exposure:
+    /// auto exposure over burst exposure (time times gain), 1.0 for none.
+    pub exposure_gain: f32,
 }
 
 impl Default for BurstModeConfig {
@@ -235,6 +238,7 @@ impl Default for BurstModeConfig {
             save_burst_raw_dng: false, // Don't save raw DNG frames by default
             encoding_format: super::EncodingFormat::Jpeg, // Default to JPEG
             camera_metadata: CaptureMetadata::default(),
+            exposure_gain: 1.0,
         }
     }
 }
@@ -2182,6 +2186,8 @@ impl BurstModeGpuPipeline {
             || !(0.0..=1.0).contains(&config.shadow_boost)
             || !config.local_contrast.is_finite()
             || !(0.0..=1.0).contains(&config.local_contrast)
+            || !config.exposure_gain.is_finite()
+            || config.exposure_gain < 1.0
         {
             return Err("Invalid linear tone-map input".into());
         }
@@ -2247,7 +2253,7 @@ impl BurstModeGpuPipeline {
             row_offset: u32,
             strip_rows: u32,
             isp_gamma: u32,
-            _pad1: u32,
+            exposure_gain: f32,
         }
 
         // Create uniform buffers for lum_width, lum_height, block_size (single u32 each)
@@ -2441,7 +2447,7 @@ impl BurstModeGpuPipeline {
                 // curve only. Shadow lifting, highlight compression and local
                 // contrast made burst photos hazy next to single photos.
                 isp_gamma: u32::from(input_is_linear),
-                _pad1: 0,
+                exposure_gain: config.exposure_gain,
             };
             let params_buffer = self.create_uniform_buffer(
                 "tonemap_params",

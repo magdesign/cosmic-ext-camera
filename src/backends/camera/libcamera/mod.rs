@@ -642,6 +642,7 @@ pub fn create_pipeline(
         PipelineSharedState {
             zoom: Default::default(),
             focus: Default::default(),
+            exposure: Default::default(),
             frame_sender: sender,
             still_capture: Default::default(),
             recording_sender: Arc::clone(&recording_sender),
@@ -739,6 +740,7 @@ mod tests {
             super::PipelineSharedState {
                 zoom: Default::default(),
                 focus: Default::default(),
+                exposure: Default::default(),
                 frame_sender: sender,
                 still_capture: Default::default(),
                 recording_sender: Default::default(),

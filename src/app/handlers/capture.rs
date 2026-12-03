@@ -36,6 +36,17 @@ const BURST_MODE_SUCCESS_DISPLAY_MS: u64 = 2000;
 /// Delay in ms before resetting burst mode state after an error
 const BURST_MODE_ERROR_DISPLAY_MS: u64 = 3000;
 
+/// Stops below the auto exposure that HDR+ bursts are taken at.
+const BURST_UNDEREXPOSURE_EV: f32 = 1.5;
+
+/// How long a burst waits for the sensor to report its darker exposure
+/// before it takes frames as they come.
+const BURST_EXPOSURE_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Relative difference of exposure time times gain at which a frame counts
+/// as taken at the burst exposure.
+const BURST_EXPOSURE_TOLERANCE: f64 = 0.08;
+
 /// Keep synchronous GPU waits and photo-sized CPU work off libcosmic's single
 /// async worker so preview subscriptions and animation tasks can keep running.
 /// Once started, the blocking job survives cancellation of this outer future
@@ -670,48 +681,45 @@ impl AppModel {
             // These are connected to the subscription's NativeLibcameraPipeline
             let still_capture = Arc::clone(&self.still_capture);
             self.burst_mode.raw_source = true;
+
+            // Take the burst darker than the auto exposure, so that
+            // highlights stay below the sensor's clip level. The merge
+            // averages the extra noise away and brings the brightness back.
+            let auto_exposure = self
+                .current_frame
+                .as_ref()
+                .and_then(|frame| frame.libcamera_metadata.as_ref())
+                .and_then(|meta| {
+                    Some(crate::backends::camera::exposure::ManualExposure {
+                        exposure_us: meta.exposure_time?,
+                        analogue_gain: meta.analogue_gain?,
+                    })
+                })
+                .filter(|exposure| exposure.exposure_us > 0 && exposure.analogue_gain > 0.0);
+            let burst_exposure =
+                auto_exposure.map(|exposure| exposure.darker_by(BURST_UNDEREXPOSURE_EV));
+            self.burst_mode.auto_exposure = auto_exposure;
+            let exposure_control = Arc::clone(&self.exposure_control);
+            if let Some(exposure) = burst_exposure {
+                exposure_control.set_manual(exposure);
+            }
             info!(
                 frame_count,
+                ?auto_exposure,
+                ?burst_exposure,
                 "Starting burst mode capture - raw frames from raw stream (multistream)"
             );
 
             return Task::perform(
                 async move {
-                    let mut frames: Vec<Arc<crate::backends::camera::types::CameraFrame>> =
-                        Vec::with_capacity(frame_count);
-
-                    for i in 0..frame_count {
-                        // Request a still capture from the raw stream
-                        let still_request = still_capture.request();
-
-                        // Wait for raw frame with timeout
-                        let timeout = std::time::Duration::from_secs(2);
-                        let frame = wait_for_still_frame(
-                            still_request,
-                            timeout,
-                        )
-                        .await
-                        .ok_or_else(|| {
-                            format!(
-                                "Failed to capture raw frame {}/{}: timeout waiting for raw stream",
-                                i + 1,
-                                frame_count
-                            )
-                        })?;
-
-                        info!(
-                            frame = i + 1,
-                            total = frame_count,
-                            width = frame.width,
-                            height = frame.height,
-                            format = ?frame.format,
-                            "Raw burst frame captured"
-                        );
-
-                        frames.push(Arc::new(frame));
-                    }
-
-                    Ok(frames)
+                    let result = capture_raw_burst(
+                        &still_capture,
+                        frame_count,
+                        auto_exposure.zip(burst_exposure),
+                    )
+                    .await;
+                    exposure_control.restore_auto();
+                    result
                 },
                 |result| cosmic::Action::App(Message::BurstModeRawFramesCaptured(result)),
             );
@@ -927,6 +935,7 @@ impl AppModel {
         config.camera_metadata = camera_metadata;
         config.save_burst_raw_dng = self.config.save_burst_raw;
         config.demosaic_method = self.burst_mode.demosaic_method;
+        config.exposure_gain = burst_exposure_gain(self.burst_mode.auto_exposure, &frames);
 
         // Calculate adaptive processing parameters based on scene brightness
         // estimate_scene_brightness assumes RGBA data, so skip for raw Bayer frames
@@ -3018,6 +3027,145 @@ where
 }
 
 /// Await and retire this request before releasing the application's hardware lock.
+/// Gain that brings a RAW burst taken darker back to the auto exposure: auto
+/// exposure over the first frame's reported exposure (time times gain).
+/// 1.0 when either is unknown; never darkens, capped at 8x.
+fn burst_exposure_gain(
+    auto_exposure: Option<crate::backends::camera::exposure::ManualExposure>,
+    frames: &[Arc<crate::backends::camera::types::CameraFrame>],
+) -> f32 {
+    let Some(auto) = auto_exposure else {
+        return 1.0;
+    };
+    let Some(burst) = frames
+        .first()
+        .filter(|frame| frame.format.is_bayer())
+        .and_then(|frame| frame.libcamera_metadata.as_ref())
+        .and_then(|meta| {
+            Some(crate::backends::camera::exposure::ManualExposure {
+                exposure_us: meta.exposure_time?,
+                analogue_gain: meta.analogue_gain?,
+            })
+        })
+        .filter(|burst| burst.product() > 0.0)
+    else {
+        return 1.0;
+    };
+    let gain = (auto.product() / burst.product()) as f32;
+    info!(?auto, ?burst, gain, "RAW burst exposure gain");
+    if gain.is_finite() { gain.clamp(1.0, 8.0) } else { 1.0 }
+}
+
+/// Mean level above black of a CSI-2 packed RAW frame, from the most
+/// significant bytes on a sparse grid (8-bit scale). None for other layouts.
+fn raw_brightness(frame: &crate::backends::camera::types::CameraFrame) -> Option<f32> {
+    use crate::backends::camera::types::RawLayout;
+    let meta = frame.libcamera_metadata.as_ref()?;
+    let (group, pixels) = match meta.raw_layout? {
+        RawLayout::Csi2 { bits: 10 } => (5usize, 4usize),
+        RawLayout::Csi2 { bits: 12 } => (3, 2),
+        _ => return None,
+    };
+    let black = meta.sensor_black_levels.map_or(0.0, |levels| levels[0]) * 255.0;
+    let data: &[u8] = &frame.data;
+    let stride = frame.stride as usize;
+    let groups = frame.width as usize / pixels;
+    let (mut sum, mut count) = (0u64, 0u64);
+    for row in (0..frame.height as usize).step_by(8) {
+        for g in (0..groups).step_by(4) {
+            if let Some(&msb) = data.get(row * stride + g * group) {
+                sum += u64::from(msb);
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then(|| sum as f32 / count as f32 - black)
+}
+
+/// Take `frame_count` RAW frames from the RAW stream. With a burst exposure
+/// (auto, burst), frames still taken at the auto exposure are skipped, for
+/// at most `BURST_EXPOSURE_SETTLE`. A frame counts once its metadata reports
+/// the burst exposure and its RAW brightness has dropped too, in case the
+/// metadata runs ahead of the sensor (libcamera's software ISP reported the
+/// requested instead of the applied exposure, three frames early on the IMX363).
+async fn capture_raw_burst(
+    still_capture: &Arc<crate::backends::camera::still_capture::StillCapture>,
+    frame_count: usize,
+    exposures: Option<(
+        crate::backends::camera::exposure::ManualExposure,
+        crate::backends::camera::exposure::ManualExposure,
+    )>,
+) -> Result<Vec<Arc<crate::backends::camera::types::CameraFrame>>, String> {
+    let mut frames = Vec::with_capacity(frame_count);
+    let settle_deadline = std::time::Instant::now() + BURST_EXPOSURE_SETTLE;
+    let mut skipped = 0usize;
+    // Brightness of the last frame reported at the auto exposure.
+    let mut auto_brightness: Option<f32> = None;
+    let mut settled = exposures.is_none();
+
+    while frames.len() < frame_count {
+        let frame = wait_for_still_frame(still_capture.request(), std::time::Duration::from_secs(2))
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "Failed to capture raw frame {}/{}: timeout waiting for raw stream",
+                    frames.len() + 1,
+                    frame_count
+                )
+            })?;
+
+        let reported = frame.libcamera_metadata.as_ref().and_then(|meta| {
+            Some(crate::backends::camera::exposure::ManualExposure {
+                exposure_us: meta.exposure_time?,
+                analogue_gain: meta.analogue_gain?,
+            })
+        });
+        if let (false, Some((auto, target))) = (settled, exposures) {
+            let brightness = raw_brightness(&frame);
+            let reported_target =
+                reported.is_some_and(|r| target.matches(&r, BURST_EXPOSURE_TOLERANCE));
+            // Halfway (in stops) to the expected drop counts as applied.
+            let ratio = (auto.product() / target.product()) as f32;
+            let dropped = match (brightness, auto_brightness) {
+                (Some(now), Some(before)) if ratio > 1.05 => now <= before / ratio.sqrt(),
+                _ => true,
+            };
+            if !reported_target {
+                auto_brightness = brightness.or(auto_brightness);
+            }
+            settled = reported_target && dropped;
+            if !settled {
+                if std::time::Instant::now() < settle_deadline {
+                    skipped += 1;
+                    debug!(
+                        ?reported,
+                        ?brightness,
+                        ?auto_brightness,
+                        "Burst frame not yet at burst exposure"
+                    );
+                    continue;
+                }
+                warn!(?reported, ?target, "Burst exposure did not settle, taking frames anyway");
+                settled = true;
+            }
+        }
+
+        info!(
+            frame = frames.len() + 1,
+            total = frame_count,
+            skipped,
+            width = frame.width,
+            height = frame.height,
+            format = ?frame.format,
+            ?reported,
+            "Raw burst frame captured"
+        );
+        frames.push(Arc::new(frame));
+    }
+
+    Ok(frames)
+}
+
 pub(super) async fn wait_for_still_frame(
     request: crate::backends::camera::still_capture::StillRequest,
     timeout: std::time::Duration,
