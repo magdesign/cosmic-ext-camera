@@ -3206,6 +3206,19 @@ async fn process_burst_mode_rgba(
     );
     report(0.05);
 
+    // The RGBA passes bind a whole f32 RGBA frame at once. wgpu panics on a
+    // binding past the device limit, so refuse such frames up front.
+    if let Some(frame) = frames.first() {
+        let frame_bytes = u64::from(frame.width) * u64::from(frame.height) * 16;
+        let limit = u64::from(gpu.device.limits().max_storage_buffer_binding_size);
+        if frame_bytes > limit {
+            return Err(format!(
+                "{}x{} RGBA burst needs {frame_bytes} bytes per binding, GPU allows {limit}",
+                frame.width, frame.height
+            ));
+        }
+    }
+
     // Select reference frame (5% - 10%)
     let step_start = std::time::Instant::now();
     let ref_idx = gpu.select_reference_frame(&frames).await?;

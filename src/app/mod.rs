@@ -1027,8 +1027,14 @@ impl cosmic::Application for AppModel {
         // app (or saved as DNG). Otherwise photos come from the processed
         // stream of the camera ISP, which applies its calibration (lens
         // shading, colour, black level) that the RAW path does not have.
+        // A fixed HDR+ frame count bursts on every shot, and the burst merge
+        // needs RAW frames: the processed stream gives full-size RGBA frames
+        // that exceed the GPU's storage binding limit.
+        let raw_burst = self.config.burst_mode_setting.frame_count().is_some()
+            && !self.hdr_override_disabled;
         let raw_stream = self.config.raw_photo_development
-            || self.config.photo_output_format == crate::config::PhotoOutputFormat::Dng;
+            || self.config.photo_output_format == crate::config::PhotoOutputFormat::Dng
+            || raw_burst;
 
         // Get the shared recording sender Arc so the capture thread can forward
         // frames directly to the appsrc recording pipeline (libcamera only).
