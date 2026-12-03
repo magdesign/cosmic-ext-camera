@@ -43,6 +43,7 @@ mod gpu_helpers;
 pub mod params;
 pub mod raw_dump;
 pub mod lens_shading;
+pub mod defect_pixels;
 pub mod local_tone_map;
 
 use crate::backends::camera::types::{CameraFrame, PixelFormat};
@@ -3061,10 +3062,7 @@ async fn process_burst_mode_bayer(
         "Bayer lens shading correction"
     );
     for (i, frame) in frames.iter().enumerate() {
-        let mut planes = extract_bayer_planes(frame)?;
-        if let Some(lsc) = &lens_shading {
-            lsc.apply(&mut planes, frame.width, frame.height);
-        }
+        let planes = extract_bayer_planes(frame)?;
         debug!(
             frame = i,
             half_w = planes.width,
@@ -3081,9 +3079,26 @@ async fn process_burst_mode_bayer(
         }
         planes_list.push(planes);
     }
+    // Hot pixels, found on all frames together; before lens shading, so
+    // that the planes are still in sensor levels.
+    let defects = match planes_list.first() {
+        Some(first) => {
+            let (w, h) = (first.width as usize, first.height as usize);
+            let mut data: Vec<&mut [f32]> =
+                planes_list.iter_mut().map(|p| p.data.as_mut_slice()).collect();
+            defect_pixels::correct_burst(&mut data, w, h)
+        }
+        None => 0,
+    };
+    if let Some(lsc) = &lens_shading {
+        for (planes, frame) in planes_list.iter_mut().zip(frames.iter()) {
+            lsc.apply(planes, frame.width, frame.height);
+        }
+    }
     info!(
         elapsed_ms = step_start.elapsed().as_millis(),
         frames = planes_list.len(),
+        defects,
         "Bayer plane extraction complete"
     );
     report(0.05);
