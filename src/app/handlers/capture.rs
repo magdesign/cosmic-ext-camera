@@ -2936,7 +2936,13 @@ async fn process_burst_mode_frames_with_atomic(
     });
 
     // Process using the unified GPU pipeline with progress reporting
+    let source_size = frames.first().map_or((0, 0), |f| (f.width, f.height));
     let merged = process_burst_mode(frames, config, Some(progress_callback)).await?;
+    let crop_rect = crate::pipelines::photo::burst_mode::crop_rect_for_merged(
+        crop_rect,
+        source_size,
+        &merged,
+    );
 
     // Save output with optional crop, filter, and selected encoding format.
     let output_path = save_output(

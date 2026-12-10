@@ -3346,6 +3346,25 @@ async fn process_burst_mode_rgba(
     Ok(tonemapped)
 }
 
+/// A crop rectangle (x, y, width, height) given for frames of `source`
+/// size, in the coordinates of the merged frame. The two differ for Quad
+/// Bayer sensors, whose RAW frames are merged at half their size: unscaled,
+/// the crop cut the lower right corner out of the picture.
+pub fn crop_rect_for_merged(
+    crop_rect: Option<(u32, u32, u32, u32)>,
+    source: (u32, u32),
+    merged: &MergedFrame,
+) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, w, h) = crop_rect?;
+    if source.0 == 0 || source.1 == 0 || source == (merged.width, merged.height) {
+        return Some((x, y, w, h));
+    }
+    let fx = f64::from(merged.width) / f64::from(source.0);
+    let fy = f64::from(merged.height) / f64::from(source.1);
+    let scale = |v: u32, f: f64| (f64::from(v) * f).round() as u32;
+    Some((scale(x, fx), scale(y, fy), scale(w, fx), scale(h, fy)))
+}
+
 /// Parameters for saving burst mode output
 pub struct SaveOutputParams {
     pub output_dir: std::path::PathBuf,
