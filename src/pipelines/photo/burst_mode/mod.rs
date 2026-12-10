@@ -46,6 +46,7 @@ pub mod lens_shading;
 pub mod defect_pixels;
 pub mod noise_model;
 pub mod local_tone_map;
+pub mod quad_bayer;
 
 use crate::backends::camera::types::{CameraFrame, PixelFormat};
 use crate::gpu::{self, wgpu};
@@ -3042,6 +3043,27 @@ async fn process_burst_mode_bayer(
         frames = frames.len(),
         "Processing burst mode (Bayer-domain pipeline per HDR+ paper)"
     );
+    // Quad Bayer sensors: 2x2 blocks of one colour, reported as plain Bayer.
+    let quad_bayer = config
+        .camera_metadata
+        .sensor_model
+        .as_deref()
+        .is_some_and(quad_bayer::is_quad_bayer_sensor);
+    let frames: Vec<Arc<CameraFrame>> = if quad_bayer {
+        let collapsed = frames
+            .iter()
+            .map(|frame| quad_bayer::collapse_frame(frame).map(Arc::new))
+            .collect::<Result<_, _>>()?;
+        info!(
+            sensor = ?config.camera_metadata.sensor_model,
+            width = frames[0].width / 2,
+            height = frames[0].height / 2,
+            "Quad Bayer sensor: 2x2 blocks added up to Bayer pixels"
+        );
+        collapsed
+    } else {
+        frames
+    };
 
     let report = |value: f32| {
         if let Some(cb) = &progress {
