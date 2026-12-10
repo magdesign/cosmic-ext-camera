@@ -395,8 +395,11 @@ fn apply_focus_trigger(
 }
 
 /// How long a camera's last automatic exposure is good as a start for the
-/// next stream of the same camera.
-const EXPOSURE_SEED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+/// next stream of the same camera: long enough for the restarts of a mode
+/// change or an HDR photo, short enough that the phone has not been put
+/// down or carried into other light meanwhile (a minute-old exposure from a
+/// dark table started the next preview white, with no face to find in it).
+const EXPOSURE_SEED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The last automatic exposure of each camera: (exposure time in
 /// microseconds, analogue gain, when). A restarted stream (mode change, after

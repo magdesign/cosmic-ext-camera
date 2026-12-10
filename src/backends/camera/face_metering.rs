@@ -41,6 +41,13 @@ const SMOOTHING: f32 = 0.5;
 /// face in its first frame instead of its fourth.
 static LAST_TURN: AtomicU8 = AtomicU8::new(0);
 
+/// The last face of the stream before: (region, when). A restarted stream
+/// meters for it from its first request, instead of balancing for the
+/// background until the detector has found the face again.
+static LAST_REGION: Mutex<Option<(Region, Instant)>> = Mutex::new(None);
+/// How long that region is taken for the place of the face.
+const LAST_REGION_MAX_AGE: Duration = Duration::from_secs(5);
+
 /// x, y, width, height as fractions of the frame as the sensor delivers it.
 pub type Region = [f32; 4];
 
@@ -81,7 +88,15 @@ impl FaceMetering {
                 return None;
             }
         };
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let recent = LAST_REGION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|(_, at)| at.elapsed() < LAST_REGION_MAX_AGE)
+            .map(|(region, _)| region);
+        let shared = Arc::new(Mutex::new(Shared {
+            region: recent,
+            version: u64::from(recent.is_some()),
+        }));
         // One frame waits at most: a busy detector drops the next offers.
         let (job_tx, job_rx) = sync_channel::<Job>(1);
         let worker_shared = Arc::clone(&shared);
@@ -94,7 +109,9 @@ impl FaceMetering {
                 detector.set_pyramid_scale_factor(0.8);
                 detector.set_slide_window_step(4, 4);
                 let mut turn = LAST_TURN.load(Ordering::Relaxed) % 4;
-                let mut found_turn = false;
+                // With a region from the stream before, stay with its turn
+                // for the first misses instead of dropping it at once.
+                let mut found_turn = recent.is_some();
                 let mut misses = 0u32;
                 while let Ok(job) = job_rx.recv() {
                     let (gray, w, h) = rotate(&job.gray, job.width, job.height, turn);
@@ -126,6 +143,8 @@ impl FaceMetering {
                             misses = 0;
                             state.region = Some(region);
                             state.version += 1;
+                            *LAST_REGION.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((region, Instant::now()));
                         }
                         None => {
                             misses += 1;
