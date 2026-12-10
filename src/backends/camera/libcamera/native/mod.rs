@@ -121,6 +121,7 @@ impl NativeLibcameraPipeline {
             zoom: Arc::clone(&shared.zoom),
             focus: Arc::clone(&shared.focus),
             exposure: Arc::clone(&shared.exposure),
+            face_metering: None,
             camera_id: camera_id.to_string(),
             preview_metrics: Arc::clone(&preview_metrics),
             preview_width: preview_format.width,

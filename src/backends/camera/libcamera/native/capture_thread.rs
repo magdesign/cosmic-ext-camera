@@ -33,6 +33,8 @@ pub(crate) struct CaptureThreadParams {
     pub(crate) focus: Arc<crate::backends::camera::focus::FocusControl>,
     /// Manual exposure override for HDR+ bursts
     pub(crate) exposure: Arc<crate::backends::camera::exposure::ExposureControl>,
+    /// Face detector of a front camera; started by the capture thread.
+    pub(crate) face_metering: Option<crate::backends::camera::face_metering::FaceMetering>,
     pub(crate) camera_id: String,
     pub(crate) preview_metrics: Arc<PreviewMetrics>,
     pub(crate) preview_width: u32,
@@ -365,12 +367,14 @@ fn requeue_request(
     zoom: &crate::backends::camera::zoom::ZoomControl,
     focus: &crate::backends::camera::focus::FocusControl,
     exposure: &crate::backends::camera::exposure::ExposureControl,
+    face_metering: &mut Option<crate::backends::camera::face_metering::FaceMetering>,
     scaler_crop: &mut NativeScalerCrop,
 ) {
     // Request::reuse clears controls. Reapply even when resetting to 1x.
     scaler_crop.apply(req.controls_mut(), zoom);
     apply_focus_trigger(req.controls_mut(), focus);
     apply_exposure(req.controls_mut(), exposure);
+    apply_metering_region(req.controls_mut(), face_metering);
     if let Err((_, e)) = cam.queue_request(req)
         && !stop_flag.load(Ordering::Acquire)
     {
@@ -387,6 +391,55 @@ fn apply_focus_trigger(
     if focus.take_scan_request() {
         let _ = controls.set(libcamera::controls::AfTrigger::Start);
         debug!("Autofocus scan triggered");
+    }
+}
+
+/// How long a camera's last automatic exposure is good as a start for the
+/// next stream of the same camera.
+const EXPOSURE_SEED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The last automatic exposure of each camera: (exposure time in
+/// microseconds, analogue gain, when). A restarted stream (mode change, after
+/// an HDR photo) otherwise begins at the sensor's default exposure and
+/// minimum gain, and in a dark room the exposure control needs seconds to
+/// come back: a photo taken right after the restart is black.
+static LAST_AUTO_EXPOSURE: Mutex<
+    Option<std::collections::HashMap<String, (u64, f32, std::time::Instant)>>,
+> = Mutex::new(None);
+
+fn remember_auto_exposure(camera_id: &str, metadata: &FrameMetadata) {
+    let (Some(exposure_us), Some(gain)) = (metadata.exposure_time, metadata.analogue_gain) else {
+        return;
+    };
+    if exposure_us == 0 || !(gain > 0.0) {
+        return;
+    }
+    let mut cache = LAST_AUTO_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get_or_insert_with(Default::default)
+        .insert(camera_id.to_owned(), (exposure_us, gain, std::time::Instant::now()));
+}
+
+fn recent_auto_exposure(camera_id: &str) -> Option<crate::backends::camera::exposure::ManualExposure> {
+    let cache = LAST_AUTO_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner());
+    let (exposure_us, analogue_gain, at) = *cache.as_ref()?.get(camera_id)?;
+    (at.elapsed() < EXPOSURE_SEED_MAX_AGE).then_some(
+        crate::backends::camera::exposure::ManualExposure {
+            exposure_us,
+            analogue_gain,
+        },
+    )
+}
+
+/// Put a new face rectangle (or "no face any more") on a request. The
+/// software ISP keeps the region until the next one.
+fn apply_metering_region(
+    controls: &mut libcamera::control::ControlList,
+    face_metering: &mut Option<crate::backends::camera::face_metering::FaceMetering>,
+) {
+    if let Some(region) = face_metering.as_mut().and_then(|f| f.take_update()) {
+        let _ = controls.set(MeteringRegion(region));
+        debug!(?region, "Metering region sent");
     }
 }
 
@@ -821,6 +874,31 @@ fn capture_thread_setup_and_run(
         .map_err(|e| BackendError::InitializationFailed(format!("Camera start: {}", e)))?;
     crate::startup::milestone("camera_hardware_started");
 
+    // Front camera: find the face in the preview and meter for it.
+    // 0 = front; the variant's name differs between libcamera versions.
+    let is_front = cam
+        .properties()
+        .get::<libcamera::properties::Location>()
+        .is_ok_and(|location| i32::from(location) == 0);
+    params.face_metering = if is_front {
+        crate::backends::camera::face_metering::FaceMetering::new()
+    } else {
+        None
+    };
+
+    // Start from this camera's last automatic exposure: the first requests
+    // carry it as a manual exposure, the next one switches back to automatic,
+    // which then continues from there.
+    let seed = params
+        .exposure
+        .is_auto()
+        .then(|| recent_auto_exposure(&params.camera_id))
+        .flatten();
+    if let Some(seed) = seed {
+        info!(?seed, "Starting from the last automatic exposure");
+        params.exposure.set_manual(seed);
+    }
+
     // Queue all requests
     for mut req in requests {
         scaler_crop.apply(req.controls_mut(), &params.zoom);
@@ -829,6 +907,9 @@ fn capture_thread_setup_and_run(
         if let Err((_, e)) = active_cam.queue_request(req) {
             error!(error = %e, "Failed to queue initial request");
         }
+    }
+    if seed.is_some() {
+        params.exposure.restore_auto();
     }
 
     info!("Camera started, all requests queued");
@@ -1200,6 +1281,7 @@ fn run_capture_loop(
                 &params.zoom,
                 &params.focus,
                 &params.exposure,
+                &mut params.face_metering,
                 scaler_crop,
             );
             continue;
@@ -1217,6 +1299,9 @@ fn run_capture_loop(
         metadata.colour_temperature = last_colour_temperature;
         metadata.scaler_zoom = scaler_crop.completed(req.metadata());
         metadata.raw_layout = normal_raw_layout(&formats.vf_format_name);
+        if params.exposure.is_auto() {
+            remember_auto_exposure(&params.camera_id, &metadata);
+        }
 
         // Process viewfinder buffer
         if !scaler_crop.may_dispatch_processed(metadata.scaler_zoom) {
@@ -1256,6 +1341,7 @@ fn run_capture_loop(
                         &params.zoom,
                         &params.focus,
                         &params.exposure,
+                        &mut params.face_metering,
                         scaler_crop,
                     );
                     continue;
@@ -1330,6 +1416,7 @@ fn run_capture_loop(
                                     &params.zoom,
                                     &params.focus,
                                     &params.exposure,
+                                    &mut params.face_metering,
                                     scaler_crop,
                                 );
                                 continue;
@@ -1429,6 +1516,7 @@ fn run_capture_loop(
             &params.zoom,
             &params.focus,
             &params.exposure,
+            &mut params.face_metering,
             scaler_crop,
         );
     }
@@ -1450,6 +1538,10 @@ fn dispatch_viewfinder_frame(
     is_multistream: bool,
     dispatch_context: FrameDispatchContext<RecordingFrame>,
 ) {
+    if let Some(face_metering) = params.face_metering.as_mut() {
+        face_metering.offer(&frame);
+    }
+
     static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
     crate::startup::milestone_once("first_frame_captured", &FIRST_FRAME);
 
@@ -1567,6 +1659,33 @@ impl libcamera::control::ControlEntry for ToneBlackLevel {
 }
 
 impl libcamera::control::Control for ToneBlackLevel {}
+
+/// `draft::MeteringRegion` (ID 10016) of the magdesign libcamera fork: the
+/// rectangle (x, y, width, height as fractions of the sensor frame) that
+/// exposure and white balance are set for; an empty one meters the whole
+/// picture again.
+#[derive(Debug, Clone, Copy)]
+struct MeteringRegion([f32; 4]);
+
+impl From<MeteringRegion> for libcamera::control_value::ControlValue {
+    fn from(value: MeteringRegion) -> Self {
+        value.0.into()
+    }
+}
+
+impl TryFrom<libcamera::control_value::ControlValue> for MeteringRegion {
+    type Error = libcamera::control_value::ControlValueError;
+
+    fn try_from(value: libcamera::control_value::ControlValue) -> Result<Self, Self::Error> {
+        <[f32; 4]>::try_from(value).map(Self)
+    }
+}
+
+impl libcamera::control::ControlEntry for MeteringRegion {
+    const ID: u32 = 10016;
+}
+
+impl libcamera::control::Control for MeteringRegion {}
 
 /// Extract per-frame metadata from a completed request.
 fn extract_metadata(req: &libcamera::request::Request) -> FrameMetadata {
@@ -2182,6 +2301,7 @@ mod tests {
             zoom: Default::default(),
             focus: Default::default(),
             exposure: Default::default(),
+            face_metering: None,
             camera_id: "native-dispatch-metrics-test".into(),
             preview_metrics,
             preview_width: 2,

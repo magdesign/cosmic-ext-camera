@@ -74,6 +74,11 @@ impl ExposureControl {
         *self.state.lock().unwrap() = State::Manual(exposure);
     }
 
+    /// Whether exposure is automatic, with nothing waiting to be sent.
+    pub fn is_auto(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), State::Auto)
+    }
+
     /// Return to automatic exposure.
     pub fn restore_auto(&self) {
         let mut state = self.state.lock().unwrap();

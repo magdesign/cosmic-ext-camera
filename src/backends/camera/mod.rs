@@ -16,6 +16,7 @@ pub(crate) mod preview_metrics;
 pub mod recording;
 pub(crate) mod still_capture;
 pub mod exposure;
+pub mod face_metering;
 pub mod focus;
 pub mod synthetic;
 pub mod types;
