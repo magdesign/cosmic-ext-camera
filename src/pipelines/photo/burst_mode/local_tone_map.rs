@@ -56,7 +56,9 @@ impl Default for LocalToneMap {
             stops: [-1.5, 0.0, 2.0],
             sigma: 0.2,
             strength: 1.0,
-            contrast: 0.5,
+            // 0.5 made the shadows too heavy: dark clothes and hair lost
+            // their detail
+            contrast: 0.35,
             black_fraction: 0.002,
             white_fraction: 0.997,
             sharpen: 0.6,
