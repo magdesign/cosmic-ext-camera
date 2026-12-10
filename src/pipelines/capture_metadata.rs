@@ -143,6 +143,8 @@ pub struct CaptureMetadata {
     pub iso: Option<u32>,
     /// Gain value in camera-specific units.
     pub gain: Option<i32>,
+    /// How the photo was made (for example, `HDR burst, 8 frames`).
+    pub capture_mode: Option<String>,
 }
 
 impl CaptureMetadata {
@@ -175,6 +177,9 @@ impl CaptureMetadata {
         }
         if let Some(location) = &self.camera_location {
             fields.push(format!("Position: {location}"));
+        }
+        if let Some(mode) = &self.capture_mode {
+            fields.push(format!("Mode: {mode}"));
         }
         if let Some(driver) = &self.camera_driver {
             fields.push(format!("Driver: {driver}"));

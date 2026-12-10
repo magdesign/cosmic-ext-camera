@@ -400,6 +400,7 @@ impl AppModel {
         let photo_config = self.photo_processing_config();
         let photo_session = crate::shaders::current_photo_session();
         let mut camera_metadata = self.build_camera_metadata();
+        camera_metadata.capture_mode = Some("photo".to_string());
         camera_metadata.orientation =
             crate::pipelines::capture_metadata::CaptureOrientation::from_capture(
                 media_rotation,
@@ -483,6 +484,7 @@ impl AppModel {
 
         let photo_config = self.photo_processing_config();
         let mut camera_metadata = self.build_camera_metadata();
+        camera_metadata.capture_mode = Some("photo from RAW".to_string());
         camera_metadata.orientation =
             crate::pipelines::capture_metadata::CaptureOrientation::from_capture(
                 media_rotation,
@@ -864,6 +866,7 @@ impl AppModel {
         let mut camera_metadata = live_snapshot
             .map(|s| s.camera_metadata.clone())
             .unwrap_or_else(|| self.build_camera_metadata());
+        camera_metadata.capture_mode = Some(format!("HDR burst, {} frames", frames.len()));
         let geometry_rotation = self.capture_geometry_rotation();
         let media_rotation = live_snapshot
             .map(|s| s.media_rotation)

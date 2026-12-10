@@ -1426,6 +1426,7 @@ mod tests {
             exposure_time: Some(1.0 / 30.0),
             iso: Some(200),
             gain: Some(4),
+            capture_mode: None,
         };
 
         let source = test_image(65, 33);
