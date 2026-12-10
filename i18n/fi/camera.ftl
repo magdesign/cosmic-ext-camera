@@ -305,3 +305,11 @@ toggle-motion-on = LIIKE PÄÄLLÄ
 toggle-motion-off = LIIKE POIS
 toggle-hdr-on = HDR PÄÄLLÄ
 toggle-hdr-off = HDR POIS
+
+# Camera translation
+tools-translate = Käännä
+translate-connecting = Yhdistetään LibreTranslateen…
+translate-error = Käännös ei käytettävissä
+translate-looking = Osoita tekstiä
+translate-show-original = Alkuperäinen
+translate-show-translation = Käännös

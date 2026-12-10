@@ -12,5 +12,6 @@ pub mod exposure;
 pub mod format;
 pub mod motion_photo;
 pub mod system;
+pub mod translate;
 pub mod ui;
 pub mod virtual_camera;

@@ -64,6 +64,9 @@ async-stream = "0.3.6"
 libcamera = "0.8.0"
 # Face detection for exposure and white balance (classic cascade, no runtime)
 rustface = { version = "0.1.7", default-features = false }
+# PP-OCR text recognition for camera translation; ONNX Runtime is the
+# system library, loaded when translation starts (Fedora: onnxruntime)
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-26"] }
 drm-fourcc = "2.2.0"
 turbojpeg = { version = "1.5.1", default-features = false, features = ["cmake"] }
 little_exif = "0.6.23"

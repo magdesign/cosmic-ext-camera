@@ -950,6 +950,23 @@ pub struct AppModel {
     /// Latest frame waiting for an invalidated in-flight scan to finish.
     pub(crate) pending_qr_frame: Option<Arc<CameraFrame>>,
 
+    // ===== Camera translation =====
+    /// Translate the text in the preview
+    pub translate_enabled: bool,
+    /// Show the preview without the translations (translation paused)
+    pub translate_show_original: bool,
+    /// Translations shown over the preview
+    pub translate_blocks: Vec<crate::app::translate::TranslatedBlock>,
+    /// When the shown translations arrived (empty results clear them later)
+    pub(crate) translate_blocks_at: Option<Instant>,
+    pub translate_status: TranslateStatus,
+    /// Languages the LibreTranslate server offers, and their names for the
+    /// target selector
+    pub translate_languages: Vec<crate::app::translate::libretranslate::Language>,
+    pub translate_language_names: Vec<String>,
+    pub(crate) translate_scheduler: crate::app::translate::Scheduler,
+    pub(crate) translate_engine: Arc<crate::app::translate::Engine>,
+
     // ===== Privacy Cover Detection =====
     /// Whether the camera privacy cover is closed (blocking the camera)
     pub privacy_cover_closed: bool,
@@ -1873,6 +1890,21 @@ pub enum Message {
     // ===== QR Code Detection =====
     /// Toggle QR code detection on/off
     ToggleQrDetection,
+
+    // ===== Camera translation =====
+    /// Turn translation of the preview on or off
+    ToggleTranslate,
+    /// LibreTranslate answered with its languages, or could not be reached
+    TranslateConnected(Result<Vec<crate::app::translate::libretranslate::Language>, String>),
+    /// A translation pass finished
+    TranslateUpdated {
+        generation: u64,
+        outcome: crate::app::translate::Outcome,
+    },
+    /// Target language picked (index into translate_languages)
+    TranslateTargetSelected(usize),
+    /// Show the preview without / with the translations
+    ToggleTranslateOriginal,
     /// QR detection results updated
     QrDetectionsUpdated {
         generation: u64,
@@ -2173,4 +2205,17 @@ pub struct PendingFocusCapture {
     pub requested: std::time::Instant,
     /// A frame has reported the scan as running
     pub scan_seen: bool,
+}
+
+/// What the camera translation is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TranslateStatus {
+    #[default]
+    Off,
+    /// Looking for LibreTranslate (and starting its container)
+    Connecting,
+    /// Connected; reading and translating frames
+    Ready,
+    /// LibreTranslate or OCR failed
+    Error(String),
 }

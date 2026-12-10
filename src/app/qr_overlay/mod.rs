@@ -219,10 +219,12 @@ fn transform_region(
     (x, y, width, height)
 }
 
-/// Transform normalized QR detection coordinates to screen coordinates
+/// Transform a normalized frame region to screen coordinates `(x, y, width,
+/// height)` within the overlay, through rotation, mirror and the shader's
+/// remaining digital zoom.
 #[allow(clippy::too_many_arguments)]
-pub fn transform_detection_to_screen(
-    detection: &QrDetection,
+pub(crate) fn region_to_screen(
+    bounds: &FrameRegion,
     offset_x: f32,
     offset_y: f32,
     video_width: f32,
@@ -231,7 +233,7 @@ pub fn transform_detection_to_screen(
     mirrored: bool,
     residual_zoom: f32,
 ) -> (f32, f32, f32, f32) {
-    let (nx, ny, nw, nh) = transform_region(&detection.bounds, rotation, mirrored);
+    let (nx, ny, nw, nh) = transform_region(bounds, rotation, mirrored);
     // The source pixels already include completed-request native zoom. Apply
     // only the shader's remaining centered digital crop, never total zoom.
     let zoom = if residual_zoom.is_finite() {
@@ -245,16 +247,36 @@ pub fn transform_detection_to_screen(
         nw * zoom,
         nh * zoom,
     );
+    (
+        nx * video_width + offset_x,
+        ny * video_height + offset_y,
+        nw * video_width,
+        nh * video_height,
+    )
+}
 
-    // Scale from normalized (0-1) to video pixel coordinates
-    let x = nx * video_width;
-    let y = ny * video_height;
-    let width = nw * video_width;
-    let height = nh * video_height;
-
-    // Add video offset (for letterboxing)
-    let mut screen_x = x + offset_x;
-    let mut screen_y = y + offset_y;
+/// Transform normalized QR detection coordinates to screen coordinates
+#[allow(clippy::too_many_arguments)]
+pub fn transform_detection_to_screen(
+    detection: &QrDetection,
+    offset_x: f32,
+    offset_y: f32,
+    video_width: f32,
+    video_height: f32,
+    rotation: SensorRotation,
+    mirrored: bool,
+    residual_zoom: f32,
+) -> (f32, f32, f32, f32) {
+    let (mut screen_x, mut screen_y, width, height) = region_to_screen(
+        &detection.bounds,
+        offset_x,
+        offset_y,
+        video_width,
+        video_height,
+        rotation,
+        mirrored,
+        residual_zoom,
+    );
 
     // Ensure minimum size — when we grow the box to satisfy the lower bound,
     // shift the origin so the expanded box stays centred on the original

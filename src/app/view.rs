@@ -165,6 +165,7 @@ const MOON_ICON: &[u8] = include_bytes!("../../resources/button_icons/moon.svg")
 const MOON_OFF_ICON: &[u8] = include_bytes!("../../resources/button_icons/moon-off.svg");
 /// Camera tilt/motor control icon SVG
 const CAMERA_TILT_ICON: &[u8] = include_bytes!("../../resources/button_icons/camera-tilt.svg");
+const TRANSLATE_ICON: &[u8] = include_bytes!("../../resources/button_icons/translate.svg");
 
 /// Gap left between the context drawer and the window's right/bottom edges.
 /// Matches the 8 px inset libcosmic uses for its own context-drawer overlay.
@@ -915,6 +916,8 @@ impl AppModel {
                 self.build_crop_overlay(),
                 self.build_composition_overlay(),
                 self.build_qr_overlay(),
+                self.build_translate_overlay(),
+                self.build_translate_bar(),
                 self.build_privacy_warning(),
                 top_bar_layer,
                 bottom_bar_layer
@@ -1772,6 +1775,107 @@ impl AppModel {
         )
     }
 
+    /// Translations drawn over the text they translate.
+    fn build_translate_overlay(&self) -> Element<'_, Message> {
+        let empty = || {
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+        if !self.translate_enabled || self.translate_show_original || self.translate_blocks.is_empty()
+        {
+            return empty();
+        }
+        let Some(frame) = &self.current_frame else {
+            return empty();
+        };
+        let should_mirror = self.should_mirror_preview();
+        crate::app::translate::overlay::translation_overlay(
+            &self.translate_blocks,
+            frame.width,
+            frame.height,
+            self.cover_blend(),
+            self.bar_insets(),
+            self.preview_adjusted_rotation(self.current_frame_rotation, should_mirror),
+            should_mirror,
+            crate::backends::camera::zoom::residual_zoom(self.current_zoom_level(), frame),
+        )
+    }
+
+    /// Translation controls under the top bar: state, target language,
+    /// original/translation, close.
+    fn build_translate_bar(&self) -> Element<'_, Message> {
+        use crate::app::state::TranslateStatus;
+        if !self.translate_enabled {
+            return widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+        let spacing = cosmic::theme::spacing();
+        let mut row = widget::Row::new()
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center);
+
+        let status: Option<(String, bool)> = match &self.translate_status {
+            TranslateStatus::Off | TranslateStatus::Ready => None,
+            TranslateStatus::Connecting => Some((fl!("translate-connecting"), false)),
+            TranslateStatus::Error(e) => Some((format!("{}: {e}", fl!("translate-error")), true)),
+        };
+        if let Some((text, is_error)) = status {
+            let label = widget::text(text).size(13);
+            row = row.push(if is_error {
+                label.class(cosmic::theme::Text::Color(Color::from_rgb(1.0, 0.55, 0.5)))
+            } else {
+                label
+            });
+        } else if self.translate_blocks.is_empty() && !self.translate_show_original {
+            row = row.push(widget::text(fl!("translate-looking")).size(13));
+        }
+
+        if !self.translate_language_names.is_empty() {
+            row = row.push(
+                widget::Row::new()
+                    .spacing(spacing.space_xxs)
+                    .align_y(Alignment::Center)
+                    .push(widget::text("→").size(15))
+                    .push(widget::dropdown(
+                        &self.translate_language_names,
+                        self.translate_target_index(),
+                        Message::TranslateTargetSelected,
+                    )),
+            );
+            row = row.push(
+                widget::button::text(if self.translate_show_original {
+                    fl!("translate-show-translation")
+                } else {
+                    fl!("translate-show-original")
+                })
+                .on_press(Message::ToggleTranslateOriginal),
+            );
+        }
+        row = row.push(
+            widget::button::icon(icon::from_name("window-close-symbolic"))
+                .on_press(Message::ToggleTranslate),
+        );
+
+        let bar = widget::container(row)
+            .padding([spacing.space_xxs, spacing.space_s])
+            .style(|theme| OVERLAY_CONTAINER.container_style(theme));
+        let top = self.bar_insets().top + spacing.space_xs as f32;
+        widget::container(
+            widget::Column::new()
+                .push(widget::Space::new().height(Length::Fixed(top)))
+                .push(bar)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Shrink)
+        .into()
+    }
+
     /// Build the tools menu overlay
     ///
     /// Shows timer, aspect ratio, exposure, filter buttons
@@ -1861,6 +1965,16 @@ impl AppModel {
                 fl!("tools-filter"),
                 Message::ToggleContextPage(crate::app::state::ContextPage::Filters),
                 filter_active,
+            ));
+        }
+
+        // Translate the text in the preview
+        if self.mode == CameraMode::Photo {
+            buttons.push(self.build_tools_grid_button(
+                widget::icon::from_svg_bytes(TRANSLATE_ICON).symbolic(true),
+                fl!("tools-translate"),
+                Message::ToggleTranslate,
+                self.translate_enabled,
             ));
         }
 

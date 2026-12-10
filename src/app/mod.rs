@@ -47,6 +47,7 @@ mod motor_picker;
 mod overlay_style;
 mod preview_geometry;
 pub mod qr_overlay;
+pub mod translate;
 mod recording_error;
 pub mod settings;
 mod state;
@@ -665,6 +666,15 @@ impl cosmic::Application for AppModel {
             qr_detections_shown_at: None,
             qr_detection_scheduler: Default::default(),
             pending_qr_frame: None,
+            translate_enabled: false,
+            translate_show_original: false,
+            translate_blocks: Vec::new(),
+            translate_blocks_at: None,
+            translate_status: Default::default(),
+            translate_languages: Vec::new(),
+            translate_language_names: Vec::new(),
+            translate_scheduler: Default::default(),
+            translate_engine: Default::default(),
             // Privacy cover detection
             privacy_cover_closed: false,
             idle_inhibit: None,

@@ -491,6 +491,10 @@ pub struct Config {
     pub timelapse_interval: TimelapseInterval,
     /// Haptic feedback on capture, mode switch, etc.
     pub haptic_feedback: bool,
+    /// Language the camera translates text into (LibreTranslate code);
+    /// empty until the user or the system language picks one
+    #[serde(default)]
+    pub translate_target_language: String,
     /// Photo aspect ratio preference
     pub photo_aspect_ratio: crate::app::PhotoAspectRatio,
     /// Show entire frame (Contain) instead of filling the window (Cover)
@@ -536,6 +540,7 @@ impl Default for Config {
             composition_guide: CompositionGuide::default(), // Default to None
             timelapse_interval: TimelapseInterval::default(), // Default to 2 fps
             haptic_feedback: true,  // Enable haptic feedback by default
+            translate_target_language: String::new(),
             photo_aspect_ratio: crate::app::PhotoAspectRatio::default(),
             preview_fit_to_view: false,
             key_bindings: std::collections::HashMap::new(),

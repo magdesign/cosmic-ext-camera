@@ -832,3 +832,11 @@ metainfo-caption-settings = Advanced settings
 
 insights-frame-copy-time = Frame buffer copy time
 insights-preview-delivery-drops = Camera preview drops
+
+# Camera translation
+tools-translate = Translate
+translate-connecting = Connecting to LibreTranslate…
+translate-error = Translation unavailable
+translate-looking = Point at text
+translate-show-original = Original
+translate-show-translation = Translation

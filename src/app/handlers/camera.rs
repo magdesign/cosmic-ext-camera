@@ -24,6 +24,8 @@ impl AppModel {
         self.pending_qr_frame = None;
         self.qr_detections.clear();
         self.qr_detections_shown_at = None;
+        // the same events change what the translations belong to
+        self.invalidate_translation();
     }
 
     pub(crate) fn start_qr_detection(
@@ -401,7 +403,13 @@ impl AppModel {
             self.current_frame_rotation = frame_rotation;
             self.invalidate_qr_detection();
             let qr_task = self.start_qr_detection(&frame);
-            return Task::batch([task.map(cosmic::Action::App), exposure_task, qr_task]);
+            let translate_task = self.start_translation(&frame, frame_rotation);
+            return Task::batch([
+                task.map(cosmic::Action::App),
+                exposure_task,
+                qr_task,
+                translate_task,
+            ]);
         }
 
         // During HDR+ processing, the camera stream is stopped.
@@ -449,12 +457,15 @@ impl AppModel {
         }
 
         let qr_task = self.start_qr_detection(&frame);
+        let translate_task = self.start_translation(&frame, frame_rotation);
         self.current_frame = Some(frame);
         self.current_frame_is_file_source = is_file_source;
         self.current_frame_rotation = frame_rotation;
         match self.take_focus_deferred_capture() {
-            Some(capture_task) => Task::batch([exposure_task, qr_task, capture_task]),
-            None => Task::batch([exposure_task, qr_task]),
+            Some(capture_task) => {
+                Task::batch([exposure_task, qr_task, translate_task, capture_task])
+            }
+            None => Task::batch([exposure_task, qr_task, translate_task]),
         }
     }
 

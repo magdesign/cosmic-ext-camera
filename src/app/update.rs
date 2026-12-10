@@ -85,6 +85,8 @@ impl AppModel {
                 | Message::BugReportGenerated(_)
                 | Message::InsightsCaptureComplete(_)
                 | Message::QrDetectionsUpdated { .. }
+                | Message::TranslateUpdated { .. }
+                | Message::TranslateConnected(_)
         )
     }
 
@@ -438,6 +440,14 @@ impl AppModel {
 
             // ===== QR Code Detection =====
             Message::ToggleQrDetection => self.handle_toggle_qr_detection(),
+            Message::ToggleTranslate => self.handle_toggle_translate(),
+            Message::TranslateConnected(result) => self.handle_translate_connected(result),
+            Message::TranslateUpdated {
+                generation,
+                outcome,
+            } => self.handle_translate_updated(generation, outcome),
+            Message::TranslateTargetSelected(index) => self.handle_translate_target_selected(index),
+            Message::ToggleTranslateOriginal => self.handle_toggle_translate_original(),
             Message::QrDetectionsUpdated {
                 generation,
                 detections,

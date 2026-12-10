@@ -241,7 +241,7 @@ fn detect_sync(frame: &CameraFrame, max_dimension: u32) -> Vec<QrDetection> {
 ///
 /// For YUV formats (NV12, I420, YUYV, etc.), the Y plane IS the luminance,
 /// so we can extract it directly - this is more efficient than RGB conversion.
-fn convert_to_gray(frame: &CameraFrame) -> (Vec<u8>, u32, u32) {
+pub(crate) fn convert_to_gray(frame: &CameraFrame) -> (Vec<u8>, u32, u32) {
     let width = frame.width as usize;
     let height = frame.height as usize;
     let stride = frame.stride as usize;
