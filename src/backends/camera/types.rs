@@ -711,6 +711,10 @@ pub struct FrameMetadata {
     pub colour_correction_matrix: Option<[[f32; 3]; 3]>,
     /// Sensor black level (normalized 0..1, from 16-bit SensorBlackLevels)
     pub black_level: Option<f32>,
+    /// Black point the ISP applied to its output, as a share of the output
+    /// range (draft::ToneBlackLevel of the libcamera fork): takes away the
+    /// veil of light scattered in the lens
+    pub tone_black_level: Option<f32>,
     /// Scene illuminance (lux)
     pub lux: Option<f32>,
     /// Focus figure of merit (AF quality score)

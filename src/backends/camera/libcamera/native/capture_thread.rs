@@ -1542,6 +1542,32 @@ fn carry_colour_gains(
     *last
 }
 
+/// `draft::ToneBlackLevel` (ID 10015) of the magdesign libcamera fork: the
+/// black point the software ISP applied to the frame. libcamera-rs doesn't
+/// know it, so give it a type here.
+#[derive(Debug, Clone, Copy)]
+struct ToneBlackLevel(f32);
+
+impl From<ToneBlackLevel> for libcamera::control_value::ControlValue {
+    fn from(value: ToneBlackLevel) -> Self {
+        value.0.into()
+    }
+}
+
+impl TryFrom<libcamera::control_value::ControlValue> for ToneBlackLevel {
+    type Error = libcamera::control_value::ControlValueError;
+
+    fn try_from(value: libcamera::control_value::ControlValue) -> Result<Self, Self::Error> {
+        f32::try_from(value).map(Self)
+    }
+}
+
+impl libcamera::control::ControlEntry for ToneBlackLevel {
+    const ID: u32 = 10015;
+}
+
+impl libcamera::control::Control for ToneBlackLevel {}
+
 /// Extract per-frame metadata from a completed request.
 fn extract_metadata(req: &libcamera::request::Request) -> FrameMetadata {
     use libcamera::controls;
@@ -1595,6 +1621,7 @@ fn extract_metadata(req: &libcamera::request::Request) -> FrameMetadata {
         }),
         lux: meta.get::<controls::Lux>().ok().map(|v| v.0),
         focus_fom: meta.get::<controls::FocusFoM>().ok().map(|v| v.0),
+        tone_black_level: meta.get::<ToneBlackLevel>().ok().map(|v| v.0),
     }
 }
 

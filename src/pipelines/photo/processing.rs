@@ -254,10 +254,22 @@ impl PostProcessor {
         let needs_adjustments =
             config.brightness != 0.0 || config.contrast != 1.0 || config.saturation != 1.0;
         let needs_sharpening = config.sharpening;
+        // A RAW frame developed here misses the black point the ISP gives its
+        // own output (and the preview): apply the one it reported for the frame.
+        let black_point = frame
+            .format
+            .is_bayer()
+            .then(|| frame.libcamera_metadata.as_ref()?.tone_black_level)
+            .flatten()
+            .filter(|black| *black > 0.0 && *black < 0.5);
 
-        let rgb_image = if needs_adjustments || needs_sharpening {
+        let rgb_image = if needs_adjustments || needs_sharpening || black_point.is_some() {
             tokio::task::spawn_blocking(move || {
                 let mut image = rgb_image;
+
+                if let Some(black) = black_point {
+                    Self::apply_black_point(&mut image, black);
+                }
 
                 if needs_adjustments {
                     Self::apply_adjustments(&mut image, &config);
@@ -572,6 +584,20 @@ impl PostProcessor {
         }
 
         Ok((cropped_data, crop_width, crop_height))
+    }
+
+    /// Make `black` (a share of the range) black and stretch the rest to the
+    /// full range again, as the software ISP does with its black point.
+    fn apply_black_point(image: &mut RgbImage, black: f32) {
+        let black = black * 255.0;
+        let scale = 255.0 / (255.0 - black);
+        let lut: [u8; 256] = std::array::from_fn(|v| {
+            ((v as f32 - black) * scale).round().clamp(0.0, 255.0) as u8
+        });
+        for value in image.iter_mut() {
+            *value = lut[*value as usize];
+        }
+        debug!(black, "Black point applied to the developed RAW frame");
     }
 
     /// Apply brightness, contrast, and saturation adjustments
