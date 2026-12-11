@@ -491,7 +491,7 @@ pub struct Config {
     pub timelapse_interval: TimelapseInterval,
     /// Haptic feedback on capture, mode switch, etc.
     pub haptic_feedback: bool,
-    /// Language the camera translates text into (LibreTranslate code);
+    /// Language the camera translates text into (ISO 639-1 code);
     /// empty until the user or the system language picks one
     #[serde(default)]
     pub translate_target_language: String,

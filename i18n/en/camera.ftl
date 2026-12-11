@@ -835,7 +835,7 @@ insights-preview-delivery-drops = Camera preview drops
 
 # Camera translation
 tools-translate = Translate
-translate-connecting = Connecting to LibreTranslate…
+translate-connecting = Starting the translator…
 translate-error = Translation unavailable
 translate-looking = Point at text
 translate-show-original = Original

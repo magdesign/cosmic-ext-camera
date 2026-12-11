@@ -5,8 +5,7 @@
 //! ONNX Runtime is loaded at run time from the system (Fedora package
 //! `onnxruntime`), so the camera works without it; the models are looked
 //! up in `$CAMERA_OCR_MODELS`, then in `cosmic-ext-camera/ocr` under the
-//! XDG data directories. When either is missing the translation reads with
-//! tesseract instead.
+//! XDG data directories. When either is missing there is no translation.
 
 use super::layout::{self, TextBlock};
 use super::paddle_post::{self as post, DbParams, Line};

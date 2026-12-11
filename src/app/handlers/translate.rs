@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Camera translation handlers: turning it on and off, the connection to
-//! LibreTranslate, one translation pass per frame at a time, and the
-//! target language.
+//! magi's translate engine, one translation pass per frame at a time, and
+//! the target language.
 
 use crate::app::state::{AppModel, Message, TranslateStatus};
 use crate::app::translate::{self, Outcome};
@@ -65,7 +65,12 @@ impl AppModel {
         }
         if self.translate_engine.has_backend() && !self.translate_languages.is_empty() {
             self.translate_status = TranslateStatus::Ready;
-            return Task::none();
+            // the engine may have exited while unused: start it, which
+            // also loads the models again
+            let engine = Arc::clone(&self.translate_engine);
+            return Task::perform(translate::connect(engine), |result| {
+                cosmic::Action::App(Message::TranslateConnected(result))
+            });
         }
         self.translate_status = TranslateStatus::Connecting;
         let engine = Arc::clone(&self.translate_engine);
@@ -76,19 +81,31 @@ impl AppModel {
 
     pub(crate) fn handle_translate_connected(
         &mut self,
-        result: Result<Vec<translate::libretranslate::Language>, String>,
+        result: Result<Vec<translate::magi::Language>, String>,
     ) -> Task<cosmic::Action<Message>> {
         let languages = match result {
-            Ok(languages) => languages,
+            // the target menu offers what something can be translated into
+            Ok(all) => all
+                .iter()
+                .filter(|l| all.iter().any(|s| s.targets.contains(&l.code)))
+                .cloned()
+                .collect::<Vec<_>>(),
             Err(e) => {
-                warn!(error = %e, "LibreTranslate unavailable");
+                warn!(error = %e, "Translate engine unavailable");
                 if self.translate_enabled {
                     self.translate_status = TranslateStatus::Error(e);
                 }
                 return Task::none();
             }
         };
-        info!(count = languages.len(), "LibreTranslate connected");
+        if languages.is_empty() {
+            if self.translate_enabled {
+                self.translate_status =
+                    TranslateStatus::Error("No translation models installed".into());
+            }
+            return Task::none();
+        }
+        info!(count = languages.len(), "Translate engine connected");
         self.translate_language_names = languages.iter().map(|l| l.name.clone()).collect();
         let target = &self.config.translate_target_language;
         if !languages.iter().any(|l| &l.code == target) {
@@ -109,6 +126,16 @@ impl AppModel {
             self.translate_status = TranslateStatus::Ready;
             self.translate_engine.forget_frame();
         }
+        self.warm_translation()
+    }
+
+    /// Load the models into the target language in the background.
+    fn warm_translation(&self) -> Task<cosmic::Action<Message>> {
+        let engine = Arc::clone(&self.translate_engine);
+        let target = self.config.translate_target_language.clone();
+        // nothing waits for it: a translation before it is done only
+        // takes longer
+        std::thread::spawn(move || engine.warm(&target));
         Task::none()
     }
 
@@ -172,7 +199,7 @@ impl AppModel {
         {
             self.translate_status = TranslateStatus::Ready;
         }
-        Task::none()
+        self.warm_translation()
     }
 
     pub(crate) fn handle_toggle_translate_original(&mut self) -> Task<cosmic::Action<Message>> {

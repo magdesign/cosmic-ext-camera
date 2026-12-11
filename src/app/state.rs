@@ -957,9 +957,9 @@ pub struct AppModel {
     /// When the shown translations arrived (empty results clear them later)
     pub(crate) translate_blocks_at: Option<Instant>,
     pub translate_status: TranslateStatus,
-    /// Languages the LibreTranslate server offers, and their names for the
+    /// Languages the installed models translate into, and their names for the
     /// target selector
-    pub translate_languages: Vec<crate::app::translate::libretranslate::Language>,
+    pub translate_languages: Vec<crate::app::translate::magi::Language>,
     pub translate_language_names: Vec<String>,
     pub(crate) translate_scheduler: crate::app::translate::Scheduler,
     pub(crate) translate_engine: Arc<crate::app::translate::Engine>,
@@ -1891,8 +1891,8 @@ pub enum Message {
     // ===== Camera translation =====
     /// Turn translation of the preview on or off
     ToggleTranslate,
-    /// LibreTranslate answered with its languages, or could not be reached
-    TranslateConnected(Result<Vec<crate::app::translate::libretranslate::Language>, String>),
+    /// The translate engine runs (with the installed languages), or not
+    TranslateConnected(Result<Vec<crate::app::translate::magi::Language>, String>),
     /// A translation pass finished
     TranslateUpdated {
         generation: u64,
@@ -2209,10 +2209,10 @@ pub struct PendingFocusCapture {
 pub enum TranslateStatus {
     #[default]
     Off,
-    /// Looking for LibreTranslate (and starting its container)
+    /// Starting magi's translate engine
     Connecting,
     /// Connected; reading and translating frames
     Ready,
-    /// LibreTranslate or OCR failed
+    /// The translate engine or OCR failed
     Error(String),
 }

@@ -1,24 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Live camera translation: OCR of the preview frame, source language
-//! detection and translation by the local LibreTranslate server, and an
-//! overlay that puts the translation over the original text.
+//! detection among the installed languages, translation by magi's offline
+//! translate engine, and an overlay that puts the translation over the
+//! original text.
 //!
 //! - [`paddle`] / [`paddle_post`]: PaddleOCR PP-OCRv6 small on ONNX
-//!   Runtime, the reader when its models and the library are installed
-//! - [`layout`]: geometry and text logic, and the tesseract fallback's
-//!   parsing (all tested on their own)
-//! - [`libretranslate`]: the local server
+//!   Runtime (the system's `onnxruntime` and the models in
+//!   `cosmic-ext-camera/ocr`); without them there is no translation
+//! - [`layout`]: geometry and text logic (tested on its own)
+//! - [`magi`]: the translate engine and the installed languages (never
+//!   downloads any; they are added in magi's Translate script)
 //! - [`overlay`]: the widget drawn over the preview
 //!
 //! OCR runs on the CPU (ONNX Runtime has no GPU backend for the Adreno
 //! GPUs on mainline Linux). It skips frames that look the same as the last
 //! one it read and never reads more than one frame at a time. Measured on
 //! camera frames of signs and packaging, PP-OCRv6 small read 89 % of the
-//! words, tesseract about 20 %.
+//! words (tesseract, used before, about 20 %).
 
 pub mod layout;
-pub mod libretranslate;
+pub mod magi;
 pub mod overlay;
 pub mod paddle;
 pub mod paddle_post;
@@ -27,23 +29,15 @@ use crate::app::frame_processor::FrameRegion;
 use crate::backends::camera::types::{CameraFrame, SensorRotation};
 use layout::{Quarter, Rect};
 use std::collections::HashMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-/// Longest side of the image of the first, quick pass that finds where
-/// text is (about 0.6 s at 1280x800 on SDM845). The regions it finds are
-/// then read at full resolution.
-const OCR_MAX_DIMENSION: u32 = 1280;
+/// Longest side of the small copy of the frame used to tell whether it
+/// changed.
+const SIGNATURE_MAX_DIMENSION: u32 = 1280;
 /// Longest side of the image PP-OCR reads (the measured size).
 const PADDLE_MAX_DIMENSION: u32 = 1344;
-/// Text regions read at full resolution per frame, and in parallel.
-const MAX_REGIONS: usize = 8;
-const PARALLEL_READS: usize = 3;
-/// Line height (pixels) tesseract reads best; smaller text is enlarged.
-const GOOD_LINE_HEIGHT: f32 = 32.0;
 /// Frames whose coarse signature differs less than this (mean, 0..255) from
 /// the last frame that was read are not read again.
 const UNCHANGED_DISTANCE: f32 = 3.0;
@@ -97,15 +91,16 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// State shared by the translation passes: the server, the OCR languages,
-/// the translation cache and the signature of the last frame read.
+/// State shared by the translation passes: the engine, the OCR, the
+/// translation cache and the signature of the last frame read.
 #[derive(Default)]
 pub struct Engine {
-    backend: Mutex<Option<libretranslate::Backend>>,
-    /// PP-OCRv6, or why it could not be loaded (then tesseract reads)
+    backend: Mutex<Option<magi::Backend>>,
+    /// language detection among the installed languages
+    detector: Mutex<Option<magi::Detector>>,
+    /// PP-OCRv6, or why it could not be loaded
     paddle: Mutex<Option<Result<paddle::PaddleOcr, String>>>,
-    ocr_languages: Mutex<Option<String>>,
-    cache: Mutex<HashMap<(String, String), libretranslate::Translation>>,
+    cache: Mutex<HashMap<(String, String), magi::Translation>>,
     /// detected language per lower-cased text ("" = could not be told)
     languages: Mutex<HashMap<String, String>>,
     last_signature: Mutex<Vec<u8>>,
@@ -118,8 +113,24 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
-    pub fn set_backend(&self, backend: libretranslate::Backend) {
+    pub fn set_backend(&self, backend: magi::Backend) {
+        *self.detector.lock().unwrap() = Some(magi::Detector::new(&backend.languages));
         *self.backend.lock().unwrap() = Some(backend);
+    }
+
+    /// Load the models into `target` ahead of the first text (the first
+    /// translation otherwise waits for them).
+    pub fn warm(&self, target: &str) {
+        let Some(backend) = self.backend.lock().unwrap().clone() else {
+            return;
+        };
+        for lang in &backend.languages {
+            if lang.targets.iter().any(|t| t == target)
+                && let Err(e) = magi::warm(&backend, &lang.code, target)
+            {
+                warn!(error = %e, source = %lang.code, "Loading a translation model failed");
+            }
+        }
     }
 
     pub fn has_backend(&self) -> bool {
@@ -130,24 +141,6 @@ impl Engine {
     /// target change, a camera switch, or turning translation on).
     pub fn forget_frame(&self) {
         self.last_signature.lock().unwrap().clear();
-    }
-
-    fn ocr_languages(&self) -> Result<String, String> {
-        let mut cached = self.ocr_languages.lock().unwrap();
-        if let Some(langs) = cached.as_ref() {
-            return Ok(langs.clone());
-        }
-        let offered: Vec<String> = self
-            .backend
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|b| b.languages.iter().map(|l| l.code.clone()).collect())
-            .unwrap_or_default();
-        let langs = installed_ocr_languages(&offered)?;
-        info!(languages = %langs, "Translation OCR languages");
-        *cached = Some(langs.clone());
-        Ok(langs)
     }
 
     /// Read and translate one frame. Blocking: run on a blocking thread.
@@ -163,7 +156,7 @@ impl Engine {
             return Outcome::Failed("frame data shorter than its size".into());
         }
         let (upright, uw, uh) =
-            layout::upright_gray(&full, fw, fh, Quarter::Deg0, OCR_MAX_DIMENSION);
+            layout::upright_gray(&full, fw, fh, Quarter::Deg0, SIGNATURE_MAX_DIMENSION);
 
         let signature = layout::signature(&upright, uw, uh);
         {
@@ -174,31 +167,22 @@ impl Engine {
             *last = signature;
         }
 
+        drop(upright);
         let (mut blocks, find_time) = match self.read_paddle(&full, fw, fh) {
-            Some(Ok(mut lines)) => {
+            Ok(mut lines) => {
                 // language per line, so that paragraphs do not mix languages
-                let backend = self.backend.lock().unwrap().clone();
-                if let Some(backend) = backend {
-                    for line in &mut lines {
-                        if layout::enough_for_language(&line.text) {
-                            line.lang = self.language(&backend, &line.text).unwrap_or_default();
-                        }
+                for line in &mut lines {
+                    if layout::enough_for_language(&line.text) {
+                        line.lang = self.language(&line.text);
                     }
                 }
                 (paddle_post::group_lines(&lines), start.elapsed())
             }
-            Some(Err(e)) => {
+            Err(e) => {
+                // read this frame again next time
                 self.forget_frame();
                 return Outcome::Failed(e);
             }
-            None => match self.read_tesseract(full, fw, fh, upright, uw, uh) {
-                Ok((blocks, find_time)) => (blocks, find_time),
-                Err(e) => {
-                    // read this frame again next time
-                    self.forget_frame();
-                    return Outcome::Failed(e);
-                }
-            },
         };
         let ocr_time = start.elapsed();
         blocks.retain(|b| layout::looks_like_words(&b.text));
@@ -244,68 +228,40 @@ impl Engine {
         Outcome::Blocks { blocks: out, error }
     }
 
-    /// PP-OCRv6 when its models and ONNX Runtime are there (loaded on first
-    /// use; None means: use tesseract). Reads the frame at most 1344 pixels
-    /// long, the size it was measured at.
-    fn read_paddle(&self, full: &[u8], fw: u32, fh: u32) -> Option<Result<Vec<paddle_post::Line>, String>> {
+    /// PP-OCRv6 (loaded on first use; an error when its models or ONNX
+    /// Runtime are missing).
+    fn read_paddle(&self, full: &[u8], fw: u32, fh: u32) -> Result<Vec<paddle_post::Line>, String> {
         let mut slot = self.paddle.lock().unwrap();
         let ocr = slot.get_or_insert_with(|| {
             let loaded = paddle::PaddleOcr::load();
             if let Err(e) = &loaded {
-                info!(reason = %e, "PP-OCR unavailable, reading with tesseract");
+                warn!(reason = %e, "PP-OCR unavailable, no translation");
             }
             loaded
         });
-        let ocr = ocr.as_mut().ok()?;
-        let (mut img, w, h) = layout::upright_gray(full, fw, fh, Quarter::Deg0, PADDLE_MAX_DIMENSION);
-        paddle::prepare(&mut img);
-        if let Ok(path) = std::env::var("CAMERA_TRANSLATE_DUMP") {
-            let mut data = format!("P5\n{w} {h}\n255\n").into_bytes();
-            data.extend_from_slice(&img);
-            let _ = std::fs::write(path, data);
-        }
-        Some(ocr.lines(&img, w as usize, h as usize))
+        let ocr = ocr.as_mut().map_err(|e| e.clone())?;
+        read_lines(ocr, full, fw, fh)
     }
 
-    /// Language of a text ("" when it cannot be told with confidence),
-    /// cached. Detected on the lower-cased text: in capitals LibreTranslate
-    /// takes most languages for English ("IMMUNITEETIN TUEKSI": English,
-    /// 29 %; in lower case: Finnish, 100 %).
-    fn language(&self, backend: &libretranslate::Backend, text: &str) -> Result<String, String> {
+    /// Language of a text among the installed ones ("" when it cannot be
+    /// told with confidence), cached. Detected on the lower-cased text:
+    /// text in capitals is told apart much worse.
+    fn language(&self, text: &str) -> String {
         let key = text.to_lowercase();
         if let Some(lang) = self.languages.lock().unwrap().get(&key) {
-            return Ok(lang.clone());
+            return lang.clone();
         }
-        let (lang, confidence) = libretranslate::detect(backend, &key)?;
+        let (lang, confidence) = match self.detector.lock().unwrap().as_ref() {
+            Some(d) => d.detect(&key),
+            None => (String::new(), 0.0),
+        };
         let lang = if confidence >= MIN_DETECT_CONFIDENCE { lang } else { String::new() };
         let mut cache = self.languages.lock().unwrap();
         if cache.len() >= CACHE_LIMIT {
             cache.clear();
         }
         cache.insert(key, lang.clone());
-        Ok(lang)
-    }
-
-    /// tesseract in two stages: find text at low resolution, read the
-    /// regions at full resolution.
-    fn read_tesseract(
-        &self,
-        mut full: Vec<u8>,
-        fw: u32,
-        fh: u32,
-        mut upright: Vec<u8>,
-        uw: u32,
-        uh: u32,
-    ) -> Result<(Vec<layout::TextBlock>, Duration), String> {
-        let start = Instant::now();
-        layout::stretch_contrast(&mut upright);
-        layout::stretch_contrast(&mut full);
-        let langs = self.ocr_languages()?;
-        let tsv = run_tesseract(&upright, uw, uh, &langs, "3")?;
-        let regions = layout::candidate_regions(&layout::parse_tsv(&tsv), uw, uh, MAX_REGIONS);
-        let find_time = start.elapsed();
-        let dump = std::env::var("CAMERA_TRANSLATE_DUMP").ok();
-        Ok((read_regions(&full, fw, fh, &regions, &langs, dump.as_deref()), find_time))
+        lang
     }
 
     /// Translations for the blocks, from the cache or one request for the
@@ -314,8 +270,8 @@ impl Engine {
         &self,
         blocks: &[layout::TextBlock],
         target: &str,
-    ) -> (Vec<Option<libretranslate::Translation>>, Option<String>) {
-        let mut result: Vec<Option<libretranslate::Translation>> = {
+    ) -> (Vec<Option<magi::Translation>>, Option<String>) {
+        let mut result: Vec<Option<magi::Translation>> = {
             let cache = self.cache.lock().unwrap();
             blocks
                 .iter()
@@ -332,34 +288,22 @@ impl Engine {
             return (result, None);
         }
         let Some(backend) = self.backend.lock().unwrap().clone() else {
-            return (result, Some("LibreTranslate is not connected".into()));
+            return (result, Some("The translate engine is not connected".into()));
         };
-        let mut done: Vec<(String, libretranslate::Translation)> = Vec::new();
+        let mut done: Vec<(String, magi::Translation)> = Vec::new();
         let mut error = None;
         // one detection per text, then one request per source language
         let mut by_source: Vec<(String, Vec<String>)> = Vec::new();
         for (text, known) in missing {
-            let source = if !known.is_empty() {
-                known
-            } else {
-                match self.language(&backend, &text) {
-                    Ok(s) if !s.is_empty() => s,
-                    Ok(_) => "auto".to_string(),
-                    Err(e) => {
-                        error = Some(e);
-                        break;
-                    }
-                }
-            };
-            if source == target {
-                // already in the target language: cached, never shown
-                done.push((
-                    text.clone(),
-                    libretranslate::Translation {
-                        text,
-                        source,
-                    },
-                ));
+            let source = if !known.is_empty() { known } else { self.language(&text) };
+            let has_model = backend
+                .languages
+                .iter()
+                .any(|l| l.code == source && l.targets.iter().any(|t| t == target));
+            if source == target || !has_model {
+                // already in the target language, or unknown, or no model
+                // into the target installed: cached, never shown
+                done.push((text.clone(), magi::Translation { text, source }));
                 continue;
             }
             match by_source.iter_mut().find(|(s, _)| *s == source) {
@@ -375,7 +319,7 @@ impl Engine {
                     .iter()
                     .map(|t| if layout::all_caps(t) { t.to_lowercase() } else { t.clone() })
                     .collect();
-                match libretranslate::translate(&backend, &sent, source, target) {
+                match magi::translate(&backend, &sent, source, target) {
                     Ok(translations) => {
                         done.extend(texts.iter().cloned().zip(translations).map(|(t, mut tr)| {
                             if layout::all_caps(&t) {
@@ -421,173 +365,42 @@ fn same_text(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// Tesseract model for a LibreTranslate language code.
-fn tesseract_code(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "en" => "eng",
-        "fi" => "fin",
-        "de" => "deu",
-        "sv" => "swe",
-        "fr" => "fra",
-        "es" => "spa",
-        "it" => "ita",
-        "pt" => "por",
-        "nl" => "nld",
-        "pl" => "pol",
-        "cs" => "ces",
-        "da" => "dan",
-        "nb" => "nor",
-        "et" => "est",
-        "hu" => "hun",
-        "tr" => "tur",
-        "ru" => "rus",
-        "uk" => "ukr",
-        "el" => "ell",
-        "ar" => "ara",
-        "he" => "heb",
-        "ja" => "jpn",
-        "ko" => "kor",
-        "zh" | "zh-Hans" => "chi_sim",
-        "zh-Hant" => "chi_tra",
-        _ => return None,
-    })
-}
-
-/// Tesseract languages to read with: the installed ones that LibreTranslate
-/// can translate from (a model for a language that cannot be translated
-/// only turns poorly read text into that script), at most three because
-/// each one costs time. All installed ones when none of them match.
-fn installed_ocr_languages(offered: &[String]) -> Result<String, String> {
-    let out = Command::new("tesseract")
-        .arg("--list-langs")
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("tesseract is not installed ({e})"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut langs: Vec<&str> = text
-        .lines()
-        .skip(1)
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "osd" && *l != "equ")
-        .collect();
-    if langs.is_empty() {
-        return Err("tesseract has no language data installed".into());
-    }
-    let wanted: Vec<&str> = offered.iter().filter_map(|c| tesseract_code(c)).collect();
-    if langs.iter().any(|l| wanted.contains(l)) {
-        langs.retain(|l| wanted.contains(l));
-    }
-    // English first: it is the most common text on signs and labels
-    langs.sort_by_key(|l| (*l != "eng", *l));
-    langs.truncate(3);
-    Ok(langs.join("+"))
-}
-
-/// Read each region at full resolution (enlarged when its text is small),
-/// a few at a time on separate cores. Returns the text blocks with boxes in
-/// normalised coordinates of the full image.
-fn read_regions(
-    full: &[u8],
-    width: u32,
-    height: u32,
-    regions: &[(Rect, f32)],
-    langs: &str,
-    dump: Option<&str>,
-) -> Vec<layout::TextBlock> {
-    let read_one = |(i, &(region, line)): (usize, &(Rect, f32))| -> Vec<layout::TextBlock> {
-        let line_px = line * height as f32;
-        let (crop, cw, ch) = if line_px >= 2.0 * GOOD_LINE_HEIGHT {
-            // big text: halving it averages out the sensor grain
-            let (c, w, h) = layout::crop_scaled(full, width, height, region, 1);
-            layout::upright_gray(&c, w, h, Quarter::Deg0, (w.max(h) / 2).max(1))
-        } else {
-            let scale = (GOOD_LINE_HEIGHT / line_px.max(1.0)).round().clamp(1.0, 3.0) as u32;
-            layout::crop_scaled(full, width, height, region, scale)
-        };
-        if cw == 0 {
-            return Vec::new();
-        }
-        if let Some(path) = dump {
-            let mut data = format!("P5\n{cw} {ch}\n255\n").into_bytes();
-            data.extend_from_slice(&crop);
-            let _ = std::fs::write(format!("{path}-{i}.pgm"), data);
-        }
-        // a region is a block of text: one uniform block (psm 6) reads it
-        // without tesseract hunting for layout again
-        let tsv = match run_tesseract(&crop, cw, ch, langs, "6") {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(error = %e, "Reading a text region failed");
-                return Vec::new();
-            }
-        };
-        layout::group_blocks(&layout::parse_tsv(&tsv), cw, ch)
-            .into_iter()
-            .map(|mut b| {
-                // crop coordinates -> full image
-                b.rect = Rect {
-                    x: region.x + b.rect.x * region.width,
-                    y: region.y + b.rect.y * region.height,
-                    width: b.rect.width * region.width,
-                    height: b.rect.height * region.height,
-                };
-                b.line_height *= region.height;
-                b
-            })
-            .collect()
-    };
-    let mut blocks = Vec::new();
-    let numbered: Vec<(usize, &(Rect, f32))> = regions.iter().enumerate().collect();
-    for chunk in numbered.chunks(PARALLEL_READS) {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&r| s.spawn(move || read_one(r)))
-                .collect();
-            for h in handles {
-                blocks.extend(h.join().unwrap_or_default());
-            }
-        });
-    }
-    blocks
-}
-
-/// Run tesseract on a greyscale image (as PGM on stdin), TSV on stdout.
-fn run_tesseract(
+/// Read an upright greyscale image with PP-OCRv6, at most 1344 pixels
+/// long (the size it was measured at).
+fn read_lines(
+    ocr: &mut paddle::PaddleOcr,
     gray: &[u8],
     width: u32,
     height: u32,
-    langs: &str,
-    psm: &str,
-) -> Result<String, String> {
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", langs, "--psm", psm, "tsv"])
-        // one thread: the preview and the camera need the other cores
-        .env("OMP_THREAD_LIMIT", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("tesseract is not installed ({e})"))?;
-    {
-        let mut stdin = child.stdin.take().ok_or("tesseract stdin")?;
-        let header = format!("P5\n{width} {height}\n255\n");
-        stdin
-            .write_all(header.as_bytes())
-            .and_then(|()| stdin.write_all(gray))
-            .map_err(|e| format!("tesseract: {e}"))?;
+) -> Result<Vec<paddle_post::Line>, String> {
+    let (mut img, w, h) = layout::upright_gray(gray, width, height, Quarter::Deg0, PADDLE_MAX_DIMENSION);
+    paddle::prepare(&mut img);
+    if let Ok(path) = std::env::var("CAMERA_TRANSLATE_DUMP") {
+        let mut data = format!("P5\n{w} {h}\n255\n").into_bytes();
+        data.extend_from_slice(&img);
+        let _ = std::fs::write(path, data);
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("tesseract: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("tesseract failed ({})", out.status));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    ocr.lines(&img, w as usize, h as usize)
 }
 
-/// Runs one translation pass at a time, and none sooner than MIN_INTERVAL
-/// after the last one.
+/// The text of an image file, one paragraph per line, top to bottom
+/// (`camera ocr FILE`, used by magi's ocrTranslate script).
+pub fn read_image_file(path: &std::path::Path) -> Result<Vec<String>, String> {
+    // by content: temporary files have no extension
+    let img = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .decode()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .into_luma8();
+    let (w, h) = img.dimensions();
+    let mut ocr = paddle::PaddleOcr::load()?;
+    let lines = read_lines(&mut ocr, img.as_raw(), w, h)?;
+    let mut blocks = paddle_post::group_lines(&lines);
+    blocks.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y).then(a.rect.x.total_cmp(&b.rect.x)));
+    Ok(blocks.into_iter().map(|b| b.text).collect())
+}
+
 #[derive(Debug, Default)]
 pub struct Scheduler {
     busy: bool,
@@ -635,9 +448,9 @@ pub async fn process(
 }
 
 /// Connect to the server on a blocking thread.
-pub async fn connect(engine: Arc<Engine>) -> Result<Vec<libretranslate::Language>, String> {
+pub async fn connect(engine: Arc<Engine>) -> Result<Vec<magi::Language>, String> {
     tokio::task::spawn_blocking(move || {
-        let backend = libretranslate::connect(|| info!("Starting the libretranslate container"))?;
+        let backend = magi::connect(|| info!("Starting the translate engine"))?;
         let langs = backend.languages.clone();
         engine.set_backend(backend);
         Ok(langs)

@@ -308,7 +308,7 @@ toggle-hdr-off = HDR POIS
 
 # Camera translation
 tools-translate = Käännä
-translate-connecting = Yhdistetään LibreTranslateen…
+translate-connecting = Käynnistetään kääntäjää…
 translate-error = Käännös ei käytettävissä
 translate-looking = Osoita tekstiä
 translate-show-original = Alkuperäinen
