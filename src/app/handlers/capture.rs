@@ -248,6 +248,9 @@ impl AppModel {
             });
         // Last observed controls, not a claim of exact RAW/HDR/ZSL exposure.
         // Never open/ioctl a device or initialize host discovery at shutter.
+        if self.config.geotag {
+            metadata.location = crate::backends::location::fresh_fix();
+        }
         if let Some(settings) = &self.exposure_settings {
             metadata.exposure_time = settings.exposure_time.map(|v| f64::from(v) * 0.0001);
             metadata.iso = settings.iso.and_then(|v| u32::try_from(v).ok());
@@ -1204,6 +1207,25 @@ impl AppModel {
             "Flash toggled"
         );
         self.show_toggle_feedback(crate::app::toggle_feedback::ToggleKind::Flash)
+    }
+
+    /// Satellite button: write the location into photos (when there is a
+    /// recent satellite fix) or not. Location is only followed while on.
+    pub(crate) fn handle_toggle_geotag(&mut self) -> Task<cosmic::Action<Message>> {
+        self.config.geotag = !self.config.geotag;
+        self.location_enabled.send_replace(self.config.geotag);
+        if !self.config.geotag {
+            self.location_fix = None;
+        }
+        info!(geotag = self.config.geotag, "Location in photos toggled");
+        self.persist_config_async();
+        self.show_toggle_feedback(crate::app::toggle_feedback::ToggleKind::Location)
+    }
+
+    /// The satellite button shows a fix: location on and a recent, accurate
+    /// position, which the next photo gets.
+    pub(crate) fn has_location_fix(&self) -> bool {
+        self.config.geotag && self.location_fix.is_some_and(|fix| fix.is_fresh())
     }
 
     pub(crate) fn handle_toggle_burst_mode(&mut self) -> Task<cosmic::Action<Message>> {

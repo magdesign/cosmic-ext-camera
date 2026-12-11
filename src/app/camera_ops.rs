@@ -20,6 +20,11 @@ fn framerate_matches_config(framerate: Option<&Framerate>, config_fps: Option<u3
 
 impl AppModel {
     /// Flash is available for photos, or as a hardware torch in video/timelapse.
+    /// The satellite button (location in photos) is shown in Photo mode.
+    pub(crate) fn should_show_geotag_button(&self) -> bool {
+        self.mode == CameraMode::Photo
+    }
+
     pub(crate) fn should_show_flash_button(&self) -> bool {
         self.mode == CameraMode::Photo
             || (matches!(self.mode, CameraMode::Video | CameraMode::Timelapse)

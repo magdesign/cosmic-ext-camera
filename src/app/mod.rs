@@ -479,6 +479,7 @@ impl cosmic::Application for AppModel {
         let virtual_camera_enabled = config.virtual_camera_enabled;
         let mut config_persistence = config_persistence::ConfigPersistence::default();
         config_persistence.prepare(&config);
+        let geotag = config.geotag;
         let mut app = AppModel {
             core,
             context_page: ContextPage::default(),
@@ -508,6 +509,8 @@ impl cosmic::Application for AppModel {
             display_orientation: crate::backends::display_orientation::DisplayOrientation::default(
             ),
             device_orientation: None,
+            location_enabled: tokio::sync::watch::Sender::new(geotag),
+            location_fix: None,
             window_controls: window_controls::WindowControls::default(),
             blur_frame_rotation: crate::backends::camera::types::SensorRotation::None,
             blur_frame_mirror: false,
@@ -1775,6 +1778,21 @@ impl cosmic::Application for AppModel {
             }),
         );
 
+        // Location subscription: GeoClue positions while the satellite button
+        // is on, for photo metadata (read at capture) and the button state.
+        let location_enabled = self.location_enabled.subscribe();
+        let location_sub = subscription_with_id(
+            "location",
+            cosmic::iced::stream::channel(8, async move |mut output| {
+                let mut rx = crate::backends::location::start(location_enabled);
+                while let Some(fix) = rx.recv().await {
+                    if output.send(Message::LocationUpdated(fix)).await.is_err() {
+                        break;
+                    }
+                }
+            }),
+        );
+
         // Translate Wayland keyboard-focus transitions for the camera
         // window into `WindowFocusChanged` messages; the update handler
         // forwards them into the volume_keys backend so we only grab the
@@ -1828,6 +1846,7 @@ impl cosmic::Application for AppModel {
             window_focus_sub,
             display_orientation_sub,
             device_orientation_sub,
+            location_sub,
         ])
     }
 

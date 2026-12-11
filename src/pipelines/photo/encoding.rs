@@ -880,7 +880,55 @@ fn build_standard_exif(width: u32, height: u32, camera_metadata: &CaptureMetadat
         metadata.set_tag(ExifTag::ImageDescription(description));
     }
 
+    if let Some(fix) = &camera_metadata.location {
+        set_gps_tags(&mut metadata, fix);
+    }
+
     metadata
+}
+
+/// EXIF GPS tags of a position: coordinates as degrees, minutes and
+/// seconds with their hemisphere, altitude if known, accuracy, and the UTC
+/// time of the fix.
+fn set_gps_tags(metadata: &mut Metadata, fix: &crate::backends::location::Fix) {
+    use crate::backends::location::to_dms;
+    use chrono::{Datelike, Timelike};
+    use little_exif::rational::uR64;
+
+    let rational = |value: f64, denominator: u32| uR64 {
+        nominator: (value * f64::from(denominator)).round() as u32,
+        denominator,
+    };
+    let dms = |degrees: f64| {
+        let (d, m, s) = to_dms(degrees);
+        vec![rational(f64::from(d), 1), rational(f64::from(m), 1), rational(s, 10_000)]
+    };
+
+    metadata.set_tag(ExifTag::GPSVersionID(vec![2, 3, 0, 0]));
+    metadata.set_tag(ExifTag::GPSLatitudeRef(
+        if fix.latitude < 0.0 { "S" } else { "N" }.to_string(),
+    ));
+    metadata.set_tag(ExifTag::GPSLatitude(dms(fix.latitude)));
+    metadata.set_tag(ExifTag::GPSLongitudeRef(
+        if fix.longitude < 0.0 { "W" } else { "E" }.to_string(),
+    ));
+    metadata.set_tag(ExifTag::GPSLongitude(dms(fix.longitude)));
+    if let Some(altitude) = fix.altitude {
+        metadata.set_tag(ExifTag::GPSAltitudeRef(vec![u8::from(altitude < 0.0)]));
+        metadata.set_tag(ExifTag::GPSAltitude(vec![rational(altitude.abs(), 100)]));
+    }
+    metadata.set_tag(ExifTag::GPSHPositioningError(vec![rational(fix.accuracy, 100)]));
+    metadata.set_tag(ExifTag::GPSTimeStamp(vec![
+        rational(f64::from(fix.time.hour()), 1),
+        rational(f64::from(fix.time.minute()), 1),
+        rational(f64::from(fix.time.second()), 1),
+    ]));
+    metadata.set_tag(ExifTag::GPSDateStamp(format!(
+        "{:04}:{:02}:{:02}",
+        fix.time.year(),
+        fix.time.month(),
+        fix.time.day()
+    )));
 }
 
 /// Strip data offsets for DNG encoding (used for both RGB and raw CFA data)
@@ -1427,6 +1475,7 @@ mod tests {
             iso: Some(200),
             gain: Some(4),
             capture_mode: None,
+            location: None,
         };
 
         let source = test_image(65, 33);
@@ -1488,6 +1537,67 @@ mod tests {
             tag_string(&metadata, ExifTag::ImageDescription(String::new()))
                 .contains("libcamera pipeline: simple")
         );
+        assert!(
+            metadata
+                .get_tag(&ExifTag::GPSLatitude(Vec::new()))
+                .next()
+                .is_none(),
+            "no location without a fix"
+        );
+    }
+
+    #[test]
+    fn jpeg_metadata_has_the_location_of_a_fix() {
+        let camera_metadata = CaptureMetadata {
+            location: Some(crate::backends::location::Fix {
+                latitude: 60.1699,
+                longitude: -24.9384,
+                altitude: Some(15.5),
+                accuracy: 4.0,
+                time: chrono::DateTime::from_timestamp(1_796_400_000, 0).unwrap(),
+                received: std::time::Instant::now(),
+            }),
+            ..Default::default()
+        };
+        let source = test_image(65, 33);
+        let encoded =
+            PhotoEncoder::encode_jpeg(&source, EncodingQuality::High).expect("encoding failed");
+        let encoded = PhotoEncoder::embed_standard_metadata(
+            encoded,
+            FileExtension::JPEG,
+            65,
+            33,
+            &camera_metadata,
+            MetadataFallback {
+                image: &source,
+                format: EncodingFormat::Jpeg,
+                quality: EncodingQuality::High,
+            },
+        );
+        let metadata = Metadata::new_from_vec(&encoded, FileExtension::JPEG)
+            .expect("metadata should be readable");
+
+        let rationals = |tag: ExifTag| match metadata.get_tag(&tag).next() {
+            Some(ExifTag::GPSLatitude(v) | ExifTag::GPSLongitude(v) | ExifTag::GPSAltitude(v)) => v
+                .iter()
+                .map(|r| f64::from(r.nominator) / f64::from(r.denominator))
+                .collect::<Vec<_>>(),
+            other => panic!("unexpected GPS tag: {other:?}"),
+        };
+        let latitude = rationals(ExifTag::GPSLatitude(Vec::new()));
+        assert_eq!((latitude[0], latitude[1]), (60.0, 10.0));
+        assert!((latitude[2] - 11.64).abs() < 0.001);
+        let longitude = rationals(ExifTag::GPSLongitude(Vec::new()));
+        assert_eq!((longitude[0], longitude[1]), (24.0, 56.0));
+        assert!(matches!(
+            metadata.get_tag(&ExifTag::GPSLongitudeRef(String::new())).next(),
+            Some(ExifTag::GPSLongitudeRef(r)) if r.starts_with('W')
+        ));
+        assert!(matches!(
+            metadata.get_tag(&ExifTag::GPSLatitudeRef(String::new())).next(),
+            Some(ExifTag::GPSLatitudeRef(r)) if r.starts_with('N')
+        ));
+        assert_eq!(rationals(ExifTag::GPSAltitude(Vec::new())), vec![15.5]);
     }
 
     #[test]

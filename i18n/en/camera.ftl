@@ -24,6 +24,10 @@ repository = Repository
 # Translate each complete phrase rather than joining a feature name and ON/OFF.
 toggle-flash-on = FLASH ON
 toggle-flash-off = FLASH OFF
+# Shown when the satellite button is toggled: the location of the next photos is
+# saved (when there is a satellite fix) or not.
+toggle-location-on = LOCATION ON
+toggle-location-off = LOCATION OFF
 toggle-motion-on = MOTION ON
 toggle-motion-off = MOTION OFF
 toggle-hdr-on = HDR ON

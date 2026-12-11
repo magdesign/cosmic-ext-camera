@@ -41,5 +41,6 @@ pub mod camera;
 pub mod device_orientation;
 pub mod display_orientation;
 pub mod haptic;
+pub mod location;
 pub mod virtual_camera;
 pub mod volume_keys;

@@ -39,6 +39,7 @@ impl AppModel {
                 | Message::VideoFileProgress(..)
                 | Message::DisplayOrientationChanged(_)
                 | Message::DeviceOrientationChanged(_)
+                | Message::LocationUpdated(_)
                 | Message::WindowControlsChanged(_)
                 | Message::PortalColorSchemeChanged(_)
                 | Message::CosmicThemeChanged
@@ -241,6 +242,7 @@ impl AppModel {
             // ===== Capture Operations =====
             Message::Capture => self.handle_capture(),
             Message::ToggleFlash => self.handle_toggle_flash(),
+            Message::ToggleGeotag => self.handle_toggle_geotag(),
             Message::DismissToggleFeedback(shown_at) => {
                 self.dismiss_toggle_feedback(shown_at);
                 Task::none()
@@ -303,6 +305,10 @@ impl AppModel {
             }
             Message::DeviceOrientationChanged(orientation) => {
                 self.device_orientation = orientation;
+                Task::none()
+            }
+            Message::LocationUpdated(fix) => {
+                self.location_fix = fix;
                 Task::none()
             }
             Message::DisplayOrientationChanged(orientation) => {

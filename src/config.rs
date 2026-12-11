@@ -472,6 +472,10 @@ pub struct Config {
     /// Retained when an incompatible photo format is selected.
     #[serde(default)]
     pub motion_photo: bool,
+    /// Write the location into photos when there is a recent satellite fix
+    /// (GeoClue). Off by default: a location is private.
+    #[serde(default)]
+    pub geotag: bool,
     /// Save raw burst frames as DNG files (for debugging burst mode pipeline)
     pub save_burst_raw: bool,
     /// Develop photos in the app from a separate RAW stream instead of using
@@ -532,6 +536,7 @@ impl Default for Config {
             photo_output_format: PhotoOutputFormat::default(), // Default to JPEG
             demosaic_method: crate::shaders::DemosaicMethod::default(),
             motion_photo: false,
+            geotag: false,
             save_burst_raw: false,  // Disabled by default (debugging feature)
             raw_photo_development: false, // Use the camera ISP output
             burst_mode_setting: BurstModeSetting::default(), // Default to Auto

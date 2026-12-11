@@ -145,6 +145,9 @@ pub struct CaptureMetadata {
     pub gain: Option<i32>,
     /// How the photo was made (for example, `HDR burst, 8 frames`).
     pub capture_mode: Option<String>,
+    /// Where the photo was taken, if location is on and there was a recent
+    /// satellite fix.
+    pub location: Option<crate::backends::location::Fix>,
 }
 
 impl CaptureMetadata {

@@ -131,6 +131,13 @@ const MOTION_PHOTO_OFF_ICON: &[u8] =
     include_bytes!("../../resources/button_icons/motion-photo-off.svg");
 /// Flash off icon SVG (lightning bolt with strike-through)
 const FLASH_OFF_ICON: &[u8] = include_bytes!("../../resources/button_icons/flash-off.svg");
+
+/// Location icon SVG (satellite): location goes into photos
+const SATELLITE_ICON: &[u8] = include_bytes!("../../resources/button_icons/satellite.svg");
+
+/// Location off icon SVG (satellite with strike-through)
+const SATELLITE_OFF_ICON: &[u8] =
+    include_bytes!("../../resources/button_icons/satellite-off.svg");
 /// Timer off icon SVG
 const TIMER_OFF_ICON: &[u8] = include_bytes!("../../resources/button_icons/timer-off.svg");
 /// Timer 3s icon SVG
@@ -1184,6 +1191,24 @@ impl AppModel {
                 self.flash.enabled,
                 is_disabled,
             ));
+
+            // Location in photos: crossed satellite when off, highlighted
+            // while there is a satellite fix for the next photo.
+            if self.should_show_geotag_button() {
+                capture_cells.push(axis_gap(5.0));
+                let satellite_icon = widget::icon::from_svg_bytes(if self.config.geotag {
+                    SATELLITE_ICON
+                } else {
+                    SATELLITE_OFF_ICON
+                })
+                .symbolic(true);
+                capture_cells.push(top_bar_toggle_button(
+                    satellite_icon,
+                    Message::ToggleGeotag,
+                    self.has_location_fix(),
+                    is_disabled,
+                ));
+            }
 
             if self.should_show_motion_photo_button() {
                 capture_cells.push(axis_gap(5.0));

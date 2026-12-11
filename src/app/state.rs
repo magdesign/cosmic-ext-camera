@@ -714,6 +714,11 @@ pub struct AppModel {
     /// as the screen rotation that would show the scene upright. `None` when
     /// unknown; photos then follow `display_orientation`.
     pub device_orientation: Option<crate::backends::display_orientation::DisplayOrientation>,
+    /// Location switched on (the satellite button): followed by the
+    /// location backend while true.
+    pub location_enabled: tokio::sync::watch::Sender<bool>,
+    /// Last position from the location backend, for the satellite button.
+    pub location_fix: Option<crate::backends::location::Fix>,
     /// Window buttons requested by the desktop settings portal.
     pub window_controls: super::window_controls::WindowControls,
     /// Rotation of the camera that produced the blur frame
@@ -1646,6 +1651,10 @@ pub enum Message {
     ToggleBurstMode,
     /// Toggle Motion Photo for subsequent captures without hiding its button.
     ToggleMotionPhotoCapture,
+    /// Toggle writing the location into photos (satellite button)
+    ToggleGeotag,
+    /// The location backend reported a position (`None`: none any more)
+    LocationUpdated(Option<crate::backends::location::Fix>),
     /// Dismiss only the confirmation that scheduled this timeout.
     DismissToggleFeedback(Instant),
     /// Set burst mode frame count (0 = Auto, 1 = 4 frames, 2 = 6 frames, 3 = 8 frames)

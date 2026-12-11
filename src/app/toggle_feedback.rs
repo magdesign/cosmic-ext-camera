@@ -272,12 +272,13 @@ mod tests {
                         let groups = &bar.children()[0];
                         assert_eq!(groups.children().len(), 3);
                         let capture = &groups.children()[1];
+                        // flash and location; with motion photo for JPEG/AVIF
                         assert_eq!(
                             capture.children()[0].children().len(),
                             if format == PhotoOutputFormat::Png {
-                                1
-                            } else {
                                 3
+                            } else {
+                                5
                             }
                         );
                         assert!(capture.size().width > 0.0 && capture.size().height > 0.0);
@@ -531,6 +532,7 @@ pub(crate) enum ToggleKind {
     Flash,
     MotionPhoto,
     Hdr,
+    Location,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -591,6 +593,7 @@ impl AppModel {
         let available = match feedback.kind {
             ToggleKind::Flash | ToggleKind::Hdr => self.should_show_flash_button(),
             ToggleKind::MotionPhoto => self.should_show_motion_photo_button(),
+            ToggleKind::Location => self.should_show_geotag_button(),
         };
         if !available {
             return None;
@@ -619,6 +622,14 @@ impl AppModel {
                     fl!("toggle-hdr-off")
                 },
                 self.would_use_burst_mode(),
+            ),
+            ToggleKind::Location => (
+                if self.config.geotag {
+                    fl!("toggle-location-on")
+                } else {
+                    fl!("toggle-location-off")
+                },
+                self.config.geotag,
             ),
         };
         let mut insets = Self::map_bar_insets(
