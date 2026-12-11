@@ -48,22 +48,8 @@ impl AppModel {
     // Gallery Handlers
     // =========================================================================
 
-    pub(crate) fn handle_open_gallery(&mut self) -> Task<cosmic::Action<Message>> {
+    pub(crate) fn handle_open_gallery(&self) -> Task<cosmic::Action<Message>> {
         let running_in_flatpak = std::env::var_os("FLATPAK_ID").is_some();
-
-        // Close the camera before the gallery opens. A file manager or image
-        // viewer decoding full resolution photos for thumbnails while the
-        // camera streams and processes 12 MP frames draws current spikes that
-        // pull an aged phone battery below the PMIC undervoltage limit, and
-        // the phone hard resets (seen on the Poco F1). The normal close path
-        // still finishes every pending save; the gallery is then launched as
-        // a detached process right before the app exits, in
-        // `spawn_gallery_detached`.
-        if !running_in_flatpak {
-            info!("Closing the camera to open the gallery");
-            self.open_gallery_on_exit = true;
-            return self.handle_window_close();
-        }
 
         // OpenDirectory accepts the latest media file itself, then opens its
         // containing directory and asks the file manager to select it. Unlike a
@@ -102,67 +88,6 @@ impl AppModel {
             info!("Gallery opened successfully");
         }
         Task::none()
-    }
-
-    /// Launch the file manager on the latest photo or video, or else on the
-    /// photo directory, from a detached shell that outlives the app. Called
-    /// right before the process exits, so nothing here may wait for it.
-    ///
-    /// The shell first waits until this process has fully exited, which
-    /// closes the camera and frees its GPU and CPU load, plus a short margin,
-    /// so that the file manager never runs alongside the camera.
-    pub(crate) fn spawn_gallery_detached(&self) {
-        use std::process::{Command, Stdio};
-
-        /*
-         * $1 = pid of the camera app, $2 = directory to open, $3... = the
-         * FileManager1 dbus-send arguments, if any. readlink of /proc/pid/exe
-         * fails once the process has exited, also while it is a zombie;
-         * give up waiting after 10 s.
-         */
-        const SCRIPT: &str = r#"pid="$1"; dir="$2"; shift 2
-n=0
-while readlink "/proc/$pid/exe" >/dev/null 2>&1 && [ "$n" -lt 100 ]; do
-	sleep 0.1; n=$((n + 1))
-done
-sleep 0.5
-if [ "$#" -gt 0 ] && dbus-send "$@" >/dev/null 2>&1; then exit 0; fi
-exec xdg-open "$dir""#;
-
-        let photo_dir = crate::app::get_photo_directory(&self.config.save_folder_name);
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(SCRIPT)
-            .arg("sh")
-            .arg(std::process::id().to_string());
-
-        match self.last_media_path.as_deref() {
-            // FileManager1 pre-selects the file; without a file manager that
-            // provides it, open the file's directory instead.
-            Some(path) => {
-                let dir = std::path::Path::new(path)
-                    .parent()
-                    .unwrap_or(photo_dir.as_path())
-                    .to_path_buf();
-                command
-                    .arg(dir)
-                    .args(file_manager_dbus_args(&format!("file://{path}")));
-            }
-            None => {
-                command.arg(&photo_dir);
-            }
-        }
-
-        match command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(_) => info!("Gallery will open once the camera has closed"),
-            Err(e) => error!(error = %e, "Failed to launch the gallery"),
-        }
     }
 
     pub(crate) fn handle_gallery_portal_open_completed(

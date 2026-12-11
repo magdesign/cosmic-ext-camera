@@ -1587,9 +1587,6 @@ impl AppModel {
     /// we skip userspace cleanup entirely and let the kernel reap the
     /// process; all worker threads die atomically with no in-flight calls.
     fn shutdown_and_exit(&self, status: i32) -> ! {
-        if self.open_gallery_on_exit {
-            self.spawn_gallery_detached();
-        }
         // SAFETY: `_exit` makes no assumptions about program state; it
         // unconditionally terminates the process via the syscall.
         unsafe { libc::_exit(status) }
