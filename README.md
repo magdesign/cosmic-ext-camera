@@ -78,6 +78,65 @@ just build-release
 sudo just install
 ```
 
+#### Translation (optional)
+
+The camera can read text in the preview and translate it, offline. The
+build needs nothing extra; at run time the feature needs three parts. Without
+them the camera works, only translation is unavailable.
+
+1. **ONNX Runtime** for the text recognition, loaded when translation starts:
+
+   ```bash
+   sudo dnf install onnxruntime          # Fedora
+   ```
+
+   Another location can be given with `ORT_DYLIB_PATH=/path/to/libonnxruntime.so.1`.
+
+2. **Text recognition models** (PaddleOCR PP-OCRv6 small, Apache-2.0), in
+   `~/.local/share/cosmic-ext-camera/ocr/` (or `/usr/share/cosmic-ext-camera/ocr/`,
+   or the directory in `$CAMERA_OCR_MODELS`):
+
+   ```bash
+   M=https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6
+   D=~/.local/share/cosmic-ext-camera/ocr
+   mkdir -p $D
+   curl -L -o $D/PP-OCRv6_det_small.onnx $M/det/PP-OCRv6_det_small.onnx
+   curl -L -o $D/PP-OCRv6_rec_small.onnx $M/rec/PP-OCRv6_rec_small.onnx
+   sha256sum $D/*.onnx
+   # 090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f  PP-OCRv6_det_small.onnx
+   # 6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884  PP-OCRv6_rec_small.onnx
+   ```
+
+   `camera ocr IMAGE` prints the text of an image, to check this step.
+
+3. **The translation engine** of [magi](https://codeberg.org/magdesign/magi)
+   (`bin/magi_translate_engine.py`: Helsinki-NLP OPUS-MT models on
+   CTranslate2) with its Python environment and models in
+   `~/.local/share/magi/translate/`. On magi, the Translate script in the
+   scripts menu installs all of it ("Add language" adds more). By hand:
+
+   ```bash
+   install -D -m 755 magi_translate_engine.py ~/.local/bin/magi_translate_engine.py
+   cd ~/.local/share/magi/translate     # mkdir -p it first
+   # Python 3.12: newer versions have no ctranslate2 wheels yet
+   uv venv -p 3.12 venv
+   uv pip install -p venv/bin/python ctranslate2 sentencepiece langid
+   # one model per direction, converted once (needs transformers and torch)
+   uv pip install -p venv/bin/python "transformers<5" torch \
+       --extra-index-url https://download.pytorch.org/whl/cpu
+   for p in en-fi fi-en; do
+       venv/bin/ct2-transformers-converter --model Helsinki-NLP/opus-mt-$p \
+           --output_dir mt/opus-mt-$p --quantization int8 \
+           --copy_files source.spm target.spm
+   done
+   uv pip uninstall -p venv/bin/python torch transformers
+   ```
+
+   The camera starts the engine when it is needed, translates only between
+   the languages whose models are installed (`mt/opus-mt-SRC-DST`, no detour
+   through English) and never downloads anything. Another engine script can be
+   given with `MAGI_TRANSLATE_ENGINE`.
+
 ## CLI Usage
 
 Camera supports several command-line modes for headless operation:
