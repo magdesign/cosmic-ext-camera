@@ -112,6 +112,13 @@ enum Commands {
         #[command(subcommand)]
         mode: ProcessMode,
     },
+
+    /// Print the text of an image (the OCR of the translation), one
+    /// paragraph per line
+    Ocr {
+        /// Image file (PNG, JPEG, ...)
+        input: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -132,7 +139,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     camera::startup::start();
     let cli = Cli::parse();
 
-    let is_terminal_mode = matches!(cli.command, Some(Commands::Terminal));
+    // the text goes to stdout: no log lines there
+    let is_terminal_mode = matches!(cli.command, Some(Commands::Terminal | Commands::Ocr { .. }));
 
     // Initialize logging
     // Set RUST_LOG environment variable to control log level
@@ -169,6 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             audio,
         }) => cli::record_video(camera, duration, output, audio),
+        Some(Commands::Ocr { input }) => cli::ocr(input),
         Some(Commands::Process { mode }) => match mode {
             ProcessMode::BurstMode { input, output } => cli::process_burst_mode(input, output),
         },

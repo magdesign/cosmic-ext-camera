@@ -761,3 +761,12 @@ mod tests {
         assert_eq!(metadata.orientation, CaptureOrientation::Rotate270);
     }
 }
+
+/// Print the text of an image, one paragraph per line (OCR of the camera
+/// translation, PP-OCRv6).
+pub fn ocr(input: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    for line in camera::app::translate::read_image_file(&input)? {
+        println!("{line}");
+    }
+    Ok(())
+}
