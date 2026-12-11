@@ -205,14 +205,64 @@ fn read_device_tree_properties(camera_path: &str) -> DeviceTreeProperties {
     }
 }
 
-/// Generate a pretty display name from location (and optionally sensor model)
-fn generate_pretty_name(sensor_model: Option<&str>, location: Option<&str>) -> Option<String> {
-    match location {
-        Some("front") => Some("Front Camera".to_string()),
-        Some("back") => Some("Back Camera".to_string()),
-        Some("external") => sensor_model.map(|m| m.to_string()),
-        _ if sensor_model.is_some() => Some("Camera".to_string()),
-        _ => None,
+/// Generate a display name from the location and what the sensor is:
+/// "BackCam 12MP", "FrontCam 20MP", "FrontCam IR", so that phones with
+/// several cameras on one side tell which one has the most pixels.
+fn generate_pretty_name(
+    sensor_model: Option<&str>,
+    location: Option<&str>,
+    megapixels: Option<f64>,
+    mono: bool,
+) -> Option<String> {
+    let side = match location {
+        Some("front") => "FrontCam",
+        Some("back") => "BackCam",
+        Some("external") => return sensor_model.map(|m| m.to_string()),
+        _ if sensor_model.is_some() => "Camera",
+        _ => return None,
+    };
+    Some(match (mono, megapixels) {
+        // monochrome sensors on phones are the infrared ones
+        (true, _) => format!("{side} IR"),
+        (false, Some(mp)) if mp >= 0.95 => format!("{side} {}MP", mp.round() as u64),
+        (false, Some(mp)) if mp > 0.0 => format!("{side} {:.1}MP", mp),
+        _ => side.to_string(),
+    })
+}
+
+/// Megapixels of the sensor's active pixel array.
+fn sensor_megapixels(props: &libcamera::control::PropertyList) -> Option<f64> {
+    props
+        .get::<libcamera::properties::PixelArrayActiveAreas>()
+        .ok()?
+        .iter()
+        .map(|r| r.width as f64 * r.height as f64 / 1e6)
+        .reduce(f64::max)
+}
+
+/// A sensor without colour filters: its raw format is monochrome
+/// ("R8", "R10", "R12", "R16", or their packed variants "pR1x").
+fn is_mono_sensor(cam: &libcamera::camera::Camera) -> bool {
+    let Some(config) = cam.generate_configuration(&[StreamRole::Raw]) else {
+        return false;
+    };
+    config.get(0).is_some_and(|c| {
+        let b = c.get_pixel_format().fourcc().to_le_bytes();
+        matches!(b, [b'R', b'1' | b'8', ..] | [b'p', b'R', b'1', ..] | [b'Y', b'1' | b'8', ..])
+            || &b == b"GREY"
+    })
+}
+
+/// Number cameras that would get the same name: "BackCam 12MP 2".
+fn number_duplicate_names(names: &mut [String]) {
+    for i in 0..names.len() {
+        let same: Vec<usize> = (0..names.len()).filter(|&j| names[j] == names[i]).collect();
+        if same.len() > 1 {
+            let base = names[i].clone();
+            for (n, j) in same.into_iter().enumerate().skip(1) {
+                names[j] = format!("{base} {}", n + 1);
+            }
+        }
     }
 }
 
@@ -428,9 +478,13 @@ impl LibcameraBackend {
                 .unwrap_or(dt.rotation);
 
             // Generate pretty name
-            let pretty_name =
-                generate_pretty_name(sensor_model.as_deref(), camera_location.as_deref())
-                    .unwrap_or_else(|| sensor_model.as_deref().unwrap_or(&camera_id).to_string());
+            let pretty_name = generate_pretty_name(
+                sensor_model.as_deref(),
+                camera_location.as_deref(),
+                sensor_megapixels(&props),
+                is_mono_sensor(&cam),
+            )
+            .unwrap_or_else(|| sensor_model.as_deref().unwrap_or(&camera_id).to_string());
 
             let pipeline_handler = detect_pipeline_handler(&camera_id).map(str::to_string);
 
@@ -493,6 +547,11 @@ impl LibcameraBackend {
 
         // Sort by path for consistent ordering
         devices.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
+        number_duplicate_names(&mut names);
+        for (d, name) in devices.iter_mut().zip(names) {
+            d.name = name;
+        }
 
         // Record only successful native discovery. In particular, a failed
         // CameraManager creation must leave the topology invalidated for retry.
@@ -668,6 +727,20 @@ pub fn create_pipeline(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn camera_names_tell_the_cameras_apart() {
+        assert_eq!(super::generate_pretty_name(Some("imx363"), Some("back"), Some(12.19), false).unwrap(), "BackCam 12MP");
+        assert_eq!(super::generate_pretty_name(Some("s5k3t1"), Some("front"), Some(20.1), false).unwrap(), "FrontCam 20MP");
+        assert_eq!(super::generate_pretty_name(Some("ov7251"), Some("front"), Some(0.31), true).unwrap(), "FrontCam IR");
+        assert_eq!(super::generate_pretty_name(Some("x"), Some("back"), Some(0.31), false).unwrap(), "BackCam 0.3MP");
+        assert_eq!(super::generate_pretty_name(Some("x"), Some("back"), None, false).unwrap(), "BackCam");
+        assert_eq!(super::generate_pretty_name(Some("UVC"), Some("external"), None, false).unwrap(), "UVC");
+        let mut names = vec!["BackCam 5MP".to_string(), "FrontCam IR".into(), "BackCam 5MP".into()];
+        super::number_duplicate_names(&mut names);
+        assert_eq!(names, ["BackCam 5MP", "FrontCam IR", "BackCam 5MP 2"]);
+    }
+
     use super::detect_pipeline_handler;
 
     #[test]
