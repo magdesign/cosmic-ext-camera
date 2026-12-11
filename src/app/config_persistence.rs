@@ -31,6 +31,7 @@ macro_rules! preference_fields {
             demosaic_method,
             motion_photo,
             geotag,
+            manual_exposure,
             translate_target_language,
             save_burst_raw,
             raw_photo_development,

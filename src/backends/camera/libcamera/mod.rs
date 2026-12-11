@@ -231,6 +231,45 @@ fn generate_pretty_name(
 }
 
 /// Megapixels of the sensor's active pixel array.
+/// The longest exposure offered by hand, µs: 10 s, enough for night skies
+/// (aurora) from a phone held or propped still.
+const MAX_MANUAL_EXPOSURE_US: i64 = 10_000_000;
+
+/// The manual controls of a camera, from its control limits. Exposure time
+/// needs both its own control and the frame duration limits: the
+/// ExposureTime limits only cover the current frame length, long exposures
+/// lengthen the frames.
+fn manual_control_ranges(cam: &libcamera::camera::Camera) -> Option<ManualControlRanges> {
+    use libcamera::control::ControlEntry;
+    use libcamera::controls;
+
+    let info = cam.controls();
+    let range_f32 = |id| {
+        let i = info.find(id).ok()?;
+        Some((f32::try_from(i.min()).ok()?, f32::try_from(i.max()).ok()?))
+    };
+    let exposure = info.find(controls::ExposureTime::ID).ok()?;
+    let exposure_min = i32::try_from(exposure.min()).ok()?;
+    let exposure_max = i32::try_from(exposure.max()).ok()?;
+    let frame_max = info
+        .find(controls::FrameDurationLimits::ID)
+        .ok()
+        .and_then(|i| i64::try_from(i.max()).ok())
+        .unwrap_or(i64::from(exposure_max));
+    let longest = frame_max.clamp(i64::from(exposure_max), MAX_MANUAL_EXPOSURE_US);
+
+    Some(ManualControlRanges {
+        exposure_us: (
+            u32::try_from(exposure_min.max(1)).ok()?,
+            u32::try_from(longest).ok()?,
+        ),
+        analogue_gain: range_f32(controls::AnalogueGain::ID)?,
+        exposure_value: range_f32(controls::ExposureValue::ID),
+        lens_dioptres: range_f32(controls::LensPosition::ID),
+        awb: info.find(controls::AwbEnable::ID).is_ok(),
+    })
+}
+
 fn sensor_megapixels(props: &libcamera::control::PropertyList) -> Option<f64> {
     props
         .get::<libcamera::properties::PixelArrayActiveAreas>()
@@ -515,7 +554,10 @@ impl LibcameraBackend {
                 super::usb_name::display_name(&pretty_name, &info.path)
             });
 
+            let manual_controls = manual_control_ranges(&cam);
+
             devices.push(CameraDevice {
+                manual_controls,
                 name: pretty_name,
                 path: camera_id,
                 device_info,

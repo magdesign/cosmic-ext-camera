@@ -650,6 +650,17 @@ impl Default for PhotoProcessingGate {
 
 /// The application model stores app-specific state used to describe its interface and
 /// drive its logic.
+/// A long exposure photo in progress.
+#[derive(Debug, Clone, Copy)]
+pub struct LongExposureCapture {
+    pub target: crate::backends::camera::exposure::ManualExposure,
+    /// When the shutter was pressed
+    pub pressed: Instant,
+    /// When the long exposure began: after the last frame still taken
+    /// with the preview exposure (the frames already on their way)
+    pub started: Instant,
+}
+
 #[cfg_attr(test, derive(Default))]
 pub struct AppModel {
     /// Application state which is managed by the COSMIC runtime.
@@ -714,6 +725,12 @@ pub struct AppModel {
     /// as the screen rotation that would show the scene upright. `None` when
     /// unknown; photos then follow `display_orientation`.
     pub device_orientation: Option<crate::backends::display_orientation::DisplayOrientation>,
+    /// A long manual exposure being taken for a photo (see
+    /// `PREVIEW_MAX_EXPOSURE_US`): the camera is switched to it on the
+    /// shutter, the first frame taken with it becomes the photo.
+    pub long_exposure: Option<LongExposureCapture>,
+    /// The frame of a long exposure is being captured
+    pub long_exposure_frame: bool,
     /// Location switched on (the satellite button): followed by the
     /// location backend while true.
     pub location_enabled: tokio::sync::watch::Sender<bool>,

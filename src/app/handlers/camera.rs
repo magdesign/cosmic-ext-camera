@@ -251,6 +251,16 @@ impl AppModel {
         // (e.g., hotplug removed current camera and we fall back to index 0 again)
         self.camera_stream_restart_counter = self.camera_stream_restart_counter.wrapping_add(1);
 
+        // The exposure picker of a libcamera camera starts over with the new
+        // camera: automatic exposure, focus and white balance, and that
+        // camera's own last manual exposure on offer.
+        if self.libcamera_manual_ranges().is_some() {
+            self.exposure_settings = Some(Default::default());
+            self.color_settings = Some(Default::default());
+            self.exposure_control.set_user(Default::default());
+            self.long_exposure = None;
+        }
+
         // Re-query exposure controls for the new camera
         self.query_exposure_controls_task()
     }
@@ -311,6 +321,9 @@ impl AppModel {
                 return Task::done(cosmic::Action::App(Message::BurstModeFramesCollected));
             }
             return Task::none();
+        }
+        if let Some(photo) = self.take_long_exposure_frame(&frame) {
+            return Task::batch([photo, self.handle_camera_frame(frame)]);
         }
         static FIRST_FRAME: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);

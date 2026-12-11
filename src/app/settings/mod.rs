@@ -5,7 +5,7 @@
 //! This module handles settings drawer UI:
 //! - Main settings view
 
-mod touch_toggle;
+pub(crate) mod touch_toggle;
 pub mod view;
 #[cfg(test)]
 pub(crate) mod widget_test_support;

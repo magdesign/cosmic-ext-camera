@@ -410,6 +410,18 @@ static LAST_AUTO_EXPOSURE: Mutex<
     Option<std::collections::HashMap<String, (u64, f32, std::time::Instant)>>,
 > = Mutex::new(None);
 
+/// The camera's default frame duration limits in microseconds.
+fn default_frame_limits(cam: &libcamera::camera::ActiveCamera) -> Option<[i64; 2]> {
+    use libcamera::control::ControlEntry;
+    let info = cam
+        .controls()
+        .find(libcamera::controls::FrameDurationLimits::ID)
+        .ok()?;
+    <[i64; 2]>::try_from(info.def())
+        .ok()
+        .or_else(|| Some([i64::try_from(info.min()).ok()?, i64::try_from(info.max()).ok()?]))
+}
+
 fn remember_auto_exposure(camera_id: &str, metadata: &FrameMetadata) {
     let (Some(exposure_us), Some(gain)) = (metadata.exposure_time, metadata.analogue_gain) else {
         return;
@@ -447,7 +459,8 @@ fn apply_metering_region(
 }
 
 /// Put the HDR+ burst exposure override on a request: a manual exposure
-/// time and gain while it is set, automatic exposure once afterwards.
+/// time and gain while it is set, automatic exposure once afterwards. Then
+/// the user's settings, when they changed (not during a burst).
 fn apply_exposure(
     controls: &mut libcamera::control::ControlList,
     exposure: &crate::backends::camera::exposure::ExposureControl,
@@ -463,6 +476,8 @@ fn apply_exposure(
                 i32::try_from(manual.exposure_us).unwrap_or(i32::MAX),
             ));
             let _ = controls.set(AnalogueGain(manual.analogue_gain));
+            // a long exposure photo needs frames as long as it
+            lengthen_frames(controls, manual.exposure_us, exposure);
         }
         Some(ExposureRequest::Auto) => {
             let _ = controls.set(ExposureTimeMode::Auto);
@@ -470,6 +485,98 @@ fn apply_exposure(
             debug!("Automatic exposure restored");
         }
     }
+    if !exposure.burst_active()
+        && let Some(user) = exposure.take_user_request()
+    {
+        apply_user_controls(controls, &user, exposure);
+    }
+}
+
+/// Frame time beyond the exposure time of a long manual exposure, µs.
+const LONG_EXPOSURE_FRAME_MARGIN_US: i64 = 20_000;
+
+/// Frames long enough for an exposure longer than the default frames allow.
+fn lengthen_frames(
+    controls: &mut libcamera::control::ControlList,
+    exposure_us: u64,
+    exposure: &crate::backends::camera::exposure::ExposureControl,
+) {
+    let us = i64::try_from(exposure_us).unwrap_or(i64::MAX);
+    if let Some([min, max]) = exposure.default_frame_limits()
+        && us.saturating_add(LONG_EXPOSURE_FRAME_MARGIN_US) > max
+    {
+        let _ = controls.set(libcamera::controls::FrameDurationLimits([
+            min,
+            us.saturating_add(LONG_EXPOSURE_FRAME_MARGIN_US),
+        ]));
+        exposure.swap_frames_lengthened(true);
+    }
+}
+
+/// The user's settings (exposure picker) on a request. A manual exposure
+/// time longer than the camera's frames lengthens them (night shots of
+/// several seconds); automatic exposure then gets the default limits back.
+/// The limits are left alone otherwise: the IPA has its own default.
+fn apply_user_controls(
+    controls: &mut libcamera::control::ControlList,
+    user: &crate::backends::camera::exposure::UserControls,
+    exposure: &crate::backends::camera::exposure::ExposureControl,
+) {
+    let default_frame_limits = exposure.default_frame_limits();
+    use libcamera::controls::{
+        AfMode, AnalogueGain, AnalogueGainMode, AwbEnable, ExposureTime, ExposureTimeMode,
+        ExposureValue, FrameDurationLimits, LensPosition,
+    };
+
+    match user.exposure_us {
+        Some(us) => {
+            let us = i64::try_from(us).unwrap_or(i64::MAX);
+            let _ = controls.set(ExposureTimeMode::Manual);
+            let _ = controls.set(ExposureTime(i32::try_from(us).unwrap_or(i32::MAX)));
+            if let Some([min, max]) = default_frame_limits
+                && us.saturating_add(LONG_EXPOSURE_FRAME_MARGIN_US) > max
+            {
+                let _ = controls.set(FrameDurationLimits([
+                    min,
+                    us.saturating_add(LONG_EXPOSURE_FRAME_MARGIN_US),
+                ]));
+                exposure.swap_frames_lengthened(true);
+            } else if exposure.swap_frames_lengthened(false)
+                && let Some(limits) = default_frame_limits
+            {
+                let _ = controls.set(FrameDurationLimits(limits));
+            }
+        }
+        None => {
+            let _ = controls.set(ExposureTimeMode::Auto);
+            if exposure.swap_frames_lengthened(false)
+                && let Some(limits) = default_frame_limits
+            {
+                let _ = controls.set(FrameDurationLimits(limits));
+            }
+        }
+    }
+    match user.analogue_gain {
+        Some(gain) => {
+            let _ = controls.set(AnalogueGainMode::Manual);
+            let _ = controls.set(AnalogueGain(gain));
+        }
+        None => {
+            let _ = controls.set(AnalogueGainMode::Auto);
+        }
+    }
+    let _ = controls.set(ExposureValue(user.exposure_value));
+    match user.lens_dioptres {
+        Some(dioptres) => {
+            let _ = controls.set(AfMode::Manual);
+            let _ = controls.set(LensPosition(dioptres));
+        }
+        None => {
+            let _ = controls.set(AfMode::Continuous);
+        }
+    }
+    let _ = controls.set(AwbEnable(!user.awb_locked));
+    info!(?user, "Camera settings applied");
 }
 
 /// Read back format info from a configured stream at the given index.
@@ -888,6 +995,13 @@ fn capture_thread_setup_and_run(
     } else {
         None
     };
+
+    // The default frame duration limits, for automatic exposure after a long
+    // manual one; the user's settings go on the first requests of the stream.
+    params
+        .exposure
+        .set_default_frame_limits(default_frame_limits(&active_cam));
+    params.exposure.resend_user();
 
     // Start from this camera's last automatic exposure: the first requests
     // carry it as a manual exposure, the next one switches back to automatic,

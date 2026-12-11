@@ -76,6 +76,13 @@ async fn run_photo_save(
     .map_err(|error| format!("Photo save task failed: {error}"))?
 }
 
+/// A frame that arrives this part of the long exposure time after the frame
+/// before was exposed that long.
+const LONG_EXPOSURE_GAP: f32 = 0.9;
+
+/// The countdown is shown for long exposures from this on.
+const COUNTDOWN_MIN_EXPOSURE: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl AppModel {
     /// Acquisition and bounded processing admission shared by every photo shutter.
     /// Processing jobs alone do not lock acquisition while a slot remains.
@@ -209,6 +216,12 @@ impl AppModel {
             return false;
         }
 
+        // A manual exposure (night shots) is taken as set: the burst would
+        // replace it with its own, darker one.
+        if self.exposure_control.user().manual_exposure() {
+            return false;
+        }
+
         match self.config.burst_mode_setting {
             BurstModeSetting::Off => false,
             BurstModeSetting::Frames4
@@ -256,6 +269,13 @@ impl AppModel {
             metadata.iso = settings.iso.and_then(|v| u32::try_from(v).ok());
             metadata.gain = settings.gain;
         }
+        // A manual exposure of a libcamera camera: the values the photo is
+        // taken with, also when the ISO slider was never moved (ISO is the
+        // analogue gain times 100).
+        if let Some(target) = self.manual_exposure_target() {
+            metadata.exposure_time = Some(target.exposure_us as f64 / 1_000_000.0);
+            metadata.iso = Some((target.analogue_gain * 100.0).round() as u32);
+        }
         metadata
     }
 
@@ -271,6 +291,24 @@ impl AppModel {
         zsl_frame: Option<Arc<crate::backends::camera::types::CameraFrame>>,
     ) -> Task<cosmic::Action<Message>> {
         if !self.can_accept_photo() {
+            return Task::none();
+        }
+        // A manual exposure too long for the preview: one frame is taken
+        // with it and becomes the photo (take_long_exposure_frame).
+        if !self.long_exposure_frame
+            && !self.current_frame_is_file_source
+            && let Some(target) = self.long_exposure_target()
+        {
+            if self.long_exposure.is_none() {
+                info!(?target, "Long exposure photo started");
+                self.exposure_control.set_manual_once(target);
+                let now = std::time::Instant::now();
+                self.long_exposure = Some(crate::app::state::LongExposureCapture {
+                    target,
+                    pressed: now,
+                    started: now,
+                });
+            }
             return Task::none();
         }
         let zoom_level = self.current_zoom_level();
@@ -1207,6 +1245,63 @@ impl AppModel {
             "Flash toggled"
         );
         self.show_toggle_feedback(crate::app::toggle_feedback::ToggleKind::Flash)
+    }
+
+    /// During a long exposure photo: the first frame that arrives about the
+    /// exposure time after the frame before it becomes the photo; then the
+    /// preview exposure returns. Preview frames come at least every
+    /// `PREVIEW_MAX_EXPOSURE_US`, so such a gap only comes from a frame
+    /// exposed that long. Its metadata is not used to find it: libcamera may
+    /// report the exposure of a frame one frame late, which made the first
+    /// long frame look like a preview frame and the photo wait for a second
+    /// one. Gives up when no such frame comes.
+    pub(crate) fn take_long_exposure_frame(
+        &mut self,
+        frame: &Arc<crate::backends::camera::types::CameraFrame>,
+    ) -> Option<Task<cosmic::Action<Message>>> {
+        let long = self.long_exposure?;
+        let exposure = std::time::Duration::from_micros(long.target.exposure_us);
+        // since the frame before (or the shutter)
+        let gap = long.started.elapsed();
+        if gap >= exposure.mul_f32(LONG_EXPOSURE_GAP) {
+            let reported = frame
+                .libcamera_metadata
+                .as_ref()
+                .map(|meta| (meta.exposure_time, meta.analogue_gain));
+            info!(?gap, ?reported, "Long exposure frame captured");
+            self.long_exposure = None;
+            self.long_exposure_frame = true;
+            let task = self.capture_photo_with_frame(Some(Arc::clone(frame)));
+            self.long_exposure_frame = false;
+            return Some(task);
+        }
+        if long.pressed.elapsed() > exposure * 3 + std::time::Duration::from_secs(10) {
+            warn!(?gap, "Long exposure frame did not come, photo given up");
+            self.long_exposure = None;
+            return None;
+        }
+        // a frame still taken with the preview exposure: the long exposure
+        // begins after it
+        if let Some(long) = self.long_exposure.as_mut() {
+            long.started = std::time::Instant::now();
+        }
+        None
+    }
+
+    /// Seconds to hold still for a long exposure photo, for the countdown:
+    /// from the shutter until the photo's frame has arrived, for exposures
+    /// of `COUNTDOWN_MIN_EXPOSURE` and more. The exposure begins after the
+    /// frames already under way (`started` follows them), so the number
+    /// stays at the exposure time for that moment, then counts down, and
+    /// stays at 1 until the frame is there.
+    pub(crate) fn long_exposure_remaining(&self) -> Option<u64> {
+        let long = self.long_exposure?;
+        let exposure = std::time::Duration::from_micros(long.target.exposure_us);
+        if exposure < COUNTDOWN_MIN_EXPOSURE {
+            return None;
+        }
+        let remaining = exposure.saturating_sub(long.started.elapsed());
+        Some((remaining.as_secs_f32().ceil() as u64).max(1))
     }
 
     /// Satellite button: write the location into photos (when there is a

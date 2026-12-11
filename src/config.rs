@@ -403,6 +403,16 @@ pub fn is_cosmic_desktop() -> bool {
     *IS_COSMIC
 }
 
+/// The manual exposure last used with a camera (exposure picker of
+/// libcamera cameras), offered again when manual exposure is switched on.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default, Serialize, Deserialize)]
+pub struct ManualExposureSettings {
+    /// Exposure time in 100 µs
+    pub exposure_time: i32,
+    /// ISO (analogue gain times 100)
+    pub iso: i32,
+}
+
 /// Camera format settings for a specific camera (used for both photo and video modes)
 #[derive(Debug, Clone, CosmicConfigEntry, Eq, PartialEq, Default, Serialize, Deserialize)]
 pub struct FormatSettings {
@@ -472,6 +482,10 @@ pub struct Config {
     /// Retained when an incompatible photo format is selected.
     #[serde(default)]
     pub motion_photo: bool,
+    /// Last manual exposure per camera (key = camera device path). The
+    /// camera still starts with automatic exposure.
+    #[serde(default)]
+    pub manual_exposure: HashMap<String, ManualExposureSettings>,
     /// Write the location into photos when there is a recent satellite fix
     /// (GeoClue). Off by default: a location is private.
     #[serde(default)]
@@ -536,6 +550,7 @@ impl Default for Config {
             photo_output_format: PhotoOutputFormat::default(), // Default to JPEG
             demosaic_method: crate::shaders::DemosaicMethod::default(),
             motion_photo: false,
+            manual_exposure: HashMap::new(),
             geotag: false,
             save_burst_raw: false,  // Disabled by default (debugging feature)
             raw_photo_development: false, // Use the camera ISP output

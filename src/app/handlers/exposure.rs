@@ -12,6 +12,80 @@ use crate::backends::camera::v4l2_controls;
 use cosmic::Task;
 use tracing::{debug, info};
 
+/// The exposure picker of a libcamera camera: its manual controls, with
+/// the user's current settings. Exposure time in 100 µs on a logarithmic
+/// slider (up to the longest frame), gain as ISO (gain x 100), EV in
+/// 0.001 EV, focus in 0.01 dioptres.
+/// The picker keeps its own settings (`current`) when it is set up again,
+/// e.g. after a mode change: a long manual exposure is not in `user` (the
+/// preview stays automatic). The exposure time and ISO of a new picker come
+/// from the camera's last manual exposure (`saved`); the mode is automatic.
+fn libcamera_exposure_controls(
+    ranges: &crate::backends::camera::types::ManualControlRanges,
+    user: &crate::backends::camera::exposure::UserControls,
+    current: Option<&ExposureSettings>,
+    saved: Option<crate::config::ManualExposureSettings>,
+) -> (AvailableExposureControls, ExposureSettings, ColorSettings) {
+    use crate::app::exposure_picker::ControlRange;
+
+    let time_min = (ranges.exposure_us.0 / 100).max(1) as i32;
+    let time_max = (ranges.exposure_us.1 / 100).max(1) as i32;
+    let iso_min = (ranges.analogue_gain.0 * 100.0).round() as i32;
+    let iso_max = (ranges.analogue_gain.1 * 100.0).round() as i32;
+
+    let mut controls = AvailableExposureControls {
+        has_exposure_auto: true,
+        exposure_auto_modes: vec![ExposureMode::Auto, ExposureMode::Manual],
+        // 1/30 s to start with
+        exposure_time: ControlRange::new(time_min, time_max, 1, 333.clamp(time_min, time_max))
+            .log_scale(),
+        iso: ControlRange::new(iso_min, iso_max, 1, 400.clamp(iso_min, iso_max)),
+        has_white_balance_auto: ranges.awb,
+        ..Default::default()
+    };
+    if let Some((min, max)) = ranges.exposure_value {
+        controls.exposure_bias = ControlRange::new(
+            ((min * 1000.0) as i32).max(-2000),
+            ((max * 1000.0) as i32).min(2000),
+            100,
+            0,
+        );
+    }
+    if let Some((_, max)) = ranges.lens_dioptres {
+        controls.focus = ControlRange::new(0, (max * 100.0).round() as i32, 1, 0);
+        controls.has_focus_auto = true;
+        controls.focus_dioptres = true;
+    }
+
+    let manual = current.is_some_and(|s| s.mode == ExposureMode::Manual);
+    let settings = ExposureSettings {
+        // automatic is AperturePriority throughout the picker (its Auto
+        // button sets it, and the tools menu highlights anything else)
+        mode: if manual {
+            ExposureMode::Manual
+        } else {
+            ExposureMode::AperturePriority
+        },
+        exposure_compensation: (user.exposure_value * 1000.0).round() as i32,
+        exposure_time: current
+            .and_then(|s| s.exposure_time)
+            .or(saved.map(|s| s.exposure_time))
+            .map(|time| time.clamp(time_min, time_max)),
+        iso: current
+            .and_then(|s| s.iso)
+            .or(saved.map(|s| s.iso))
+            .map(|iso| iso.clamp(iso_min, iso_max)),
+        focus_auto: Some(user.lens_dioptres.is_none()),
+        focus_absolute: user.lens_dioptres.map(|d| (d * 100.0).round() as i32),
+        ..Default::default()
+    };
+    let color = ColorSettings {
+        white_balance_auto: ranges.awb.then_some(!user.awb_locked),
+        ..Default::default()
+    };
+    (controls, settings, color)
+}
+
 /// All exposure/color writes share the same completion protocol.
 pub(super) fn control_task(
     operation: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -67,6 +141,9 @@ impl AppModel {
         self.exposure_mode_model.activate_position(position);
 
         // Apply to camera via V4L2
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
         let Some(device_path) = self.get_v4l2_device_path() else {
             return Task::none();
         };
@@ -105,6 +182,9 @@ impl AppModel {
         }
 
         // Apply to camera via V4L2
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
         let Some(device_path) = self.get_v4l2_device_path() else {
             return Task::none();
         };
@@ -134,6 +214,9 @@ impl AppModel {
         }
 
         // Apply to camera via V4L2
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
         let Some(device_path) = self.get_v4l2_device_path() else {
             return Task::none();
         };
@@ -249,6 +332,9 @@ impl AppModel {
         }
 
         // Apply to camera via V4L2
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
         let Some(device_path) = self.get_v4l2_device_path() else {
             return Task::none();
         };
@@ -326,6 +412,9 @@ impl AppModel {
             settings.focus_absolute = Some(value);
         }
 
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
         let focus_path = self
             .get_focus_device_path()
             .or_else(|| self.get_v4l2_device_path());
@@ -347,6 +436,9 @@ impl AppModel {
             true
         };
 
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
         let focus_path = self
             .get_focus_device_path()
             .or_else(|| self.get_v4l2_device_path());
@@ -362,6 +454,16 @@ impl AppModel {
 
     /// Reset all exposure settings to camera defaults (preserving current mode)
     pub(crate) fn handle_reset_exposure_settings(&mut self) -> Task<cosmic::Action<Message>> {
+        if self.libcamera_manual_ranges().is_some() {
+            let controls = &self.available_exposure_controls;
+            if let Some(ref mut settings) = self.exposure_settings {
+                settings.exposure_compensation = 0;
+                settings.exposure_time = Some(controls.exposure_time.default);
+                settings.iso = Some(controls.iso.default);
+            }
+            self.apply_libcamera_controls();
+            return Task::none();
+        }
         let Some(device_path) = self.get_v4l2_device_path() else {
             return Task::none();
         };
@@ -455,6 +557,106 @@ impl AppModel {
     // V4L2 Helpers (used by exposure and color handlers)
     // =========================================================================
 
+    /// The manual controls of the current camera, if it is a libcamera
+    /// camera (V4L2 cameras are set through V4L2).
+    pub(crate) fn libcamera_manual_ranges(
+        &self,
+    ) -> Option<crate::backends::camera::types::ManualControlRanges> {
+        let camera = self.available_cameras.get(self.current_camera_index)?;
+        if camera.v4l2_path().is_some() {
+            return None;
+        }
+        camera.manual_controls
+    }
+
+    /// Send the picker's settings to a libcamera camera, through the capture
+    /// thread. False if the current camera is not one.
+    pub(crate) fn apply_libcamera_controls(&mut self) -> bool {
+        let Some(ranges) = self.libcamera_manual_ranges() else {
+            return false;
+        };
+        let settings = self.exposure_settings.clone().unwrap_or_default();
+        let manual = settings.mode == ExposureMode::Manual;
+        // A long exposure is only used for the photo (long_exposure_target):
+        // the preview stays automatic. Shorter manual exposures show live.
+        let preview = self.manual_exposure_target().filter(|target| {
+            target.exposure_us <= crate::backends::camera::exposure::PREVIEW_MAX_EXPOSURE_US
+        });
+        let user = crate::backends::camera::exposure::UserControls {
+            exposure_us: preview.map(|p| p.exposure_us),
+            analogue_gain: preview.map(|p| p.analogue_gain),
+            exposure_value: if manual {
+                0.0
+            } else {
+                settings.exposure_compensation as f32 / 1000.0
+            },
+            lens_dioptres: (ranges.lens_dioptres.is_some() && settings.focus_auto == Some(false))
+                .then(|| settings.focus_absolute.unwrap_or(0) as f32 / 100.0),
+            awb_locked: ranges.awb
+                && self.color_settings.as_ref().and_then(|c| c.white_balance_auto) == Some(false),
+        };
+        info!(?user, "Camera settings for libcamera");
+        self.exposure_control.set_user(user);
+        self.remember_manual_exposure();
+        true
+    }
+
+    /// The manual exposure set in the picker (libcamera cameras), limited
+    /// to the camera's ranges.
+    pub(crate) fn manual_exposure_target(
+        &self,
+    ) -> Option<crate::backends::camera::exposure::ManualExposure> {
+        let ranges = self.libcamera_manual_ranges()?;
+        let settings = self.exposure_settings.as_ref()?;
+        if settings.mode != ExposureMode::Manual {
+            return None;
+        }
+        let controls = &self.available_exposure_controls;
+        let time = settings.exposure_time.unwrap_or(controls.exposure_time.default);
+        Some(crate::backends::camera::exposure::ManualExposure {
+            exposure_us: (time.max(1) as u64 * 100)
+                .clamp(u64::from(ranges.exposure_us.0), u64::from(ranges.exposure_us.1)),
+            analogue_gain: (settings.iso.unwrap_or(controls.iso.default) as f32 / 100.0)
+                .clamp(ranges.analogue_gain.0, ranges.analogue_gain.1),
+        })
+    }
+
+    /// libcamera ID of the current camera.
+    fn current_camera_path(&self) -> Option<&String> {
+        self.available_cameras
+            .get(self.current_camera_index)
+            .map(|camera| &camera.path)
+    }
+
+    /// Save the manual exposure of the current camera when it changed, so
+    /// that it is offered again after the app is closed.
+    fn remember_manual_exposure(&mut self) {
+        let Some(target) = self.manual_exposure_target() else {
+            return;
+        };
+        let Some(path) = self.current_camera_path().cloned() else {
+            return;
+        };
+        let settings = crate::config::ManualExposureSettings {
+            exposure_time: i32::try_from(target.exposure_us / 100).unwrap_or(i32::MAX),
+            iso: (target.analogue_gain * 100.0).round() as i32,
+        };
+        if self.config.manual_exposure.get(&path) != Some(&settings) {
+            self.config.manual_exposure.insert(path, settings);
+            self.persist_config_async();
+        }
+    }
+
+    /// The manual exposure, when it is too long for the preview: the photo
+    /// is then taken with it on its own.
+    pub(crate) fn long_exposure_target(
+        &self,
+    ) -> Option<crate::backends::camera::exposure::ManualExposure> {
+        self.manual_exposure_target().filter(|target| {
+            target.exposure_us > crate::backends::camera::exposure::PREVIEW_MAX_EXPOSURE_US
+        })
+    }
+
     /// Get the V4L2 device path for the current camera
     pub(crate) fn get_v4l2_device_path(&self) -> Option<String> {
         self.available_cameras
@@ -488,6 +690,22 @@ impl AppModel {
     /// Create a task to query exposure controls for the current camera
     /// This resets exposure settings to defaults (aperture priority mode, default backlight)
     pub(crate) fn query_exposure_controls_task(&self) -> Task<cosmic::Action<Message>> {
+        if let Some(ranges) = self.libcamera_manual_ranges() {
+            let saved = self
+                .current_camera_path()
+                .and_then(|path| self.config.manual_exposure.get(path).copied());
+            let (controls, settings, color_settings) = libcamera_exposure_controls(
+                &ranges,
+                &self.exposure_control.user(),
+                self.exposure_settings.as_ref(),
+                saved,
+            );
+            return Task::done(cosmic::Action::App(Message::ExposureControlsQueried(
+                Box::new(controls),
+                settings,
+                color_settings,
+            )));
+        }
         if let Some(path) = self.get_v4l2_device_path() {
             let focus_path = self.get_focus_device_path();
             Task::perform(

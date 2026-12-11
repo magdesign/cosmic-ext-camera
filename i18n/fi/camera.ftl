@@ -303,6 +303,7 @@ toggle-flash-on = SALAMA PÄÄLLÄ
 toggle-flash-off = SALAMA POIS
 toggle-location-on = SIJAINTI PÄÄLLÄ
 toggle-location-off = SIJAINTI POIS
+long-exposure-hold-still = Pidä paikallaan
 toggle-motion-on = LIIKE PÄÄLLÄ
 toggle-motion-off = LIIKE POIS
 toggle-hdr-on = HDR PÄÄLLÄ

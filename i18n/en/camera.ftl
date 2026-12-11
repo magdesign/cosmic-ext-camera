@@ -28,6 +28,8 @@ toggle-flash-off = FLASH OFF
 # saved (when there is a satellite fix) or not.
 toggle-location-on = LOCATION ON
 toggle-location-off = LOCATION OFF
+# Shown with the countdown while a long exposure photo is taken.
+long-exposure-hold-still = Hold still
 toggle-motion-on = MOTION ON
 toggle-motion-off = MOTION OFF
 toggle-hdr-on = HDR ON

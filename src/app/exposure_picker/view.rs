@@ -4,6 +4,7 @@
 //!
 //! Floating overlay for exposure controls with semi-transparent background.
 
+use crate::app::settings::touch_toggle::TouchToggle;
 use super::ControlRange;
 use crate::app::overlay_style::PICKER_PANEL;
 use crate::app::state::{AppModel, Message};
@@ -26,6 +27,32 @@ const COLOR_WIDTHS: (f32, f32) = (SLIDER_WIDTH_COLOR, VALUE_WIDTH_COLOR);
 
 fn integer_text(value: i32) -> String {
     value.to_string()
+}
+
+/// Focus in 0.01 dioptres as a distance: 0 is infinity.
+fn format_focus_distance(centidioptres: i32) -> String {
+    if centidioptres <= 0 {
+        return "∞".to_string();
+    }
+    let metres = 100.0 / centidioptres as f64;
+    if metres < 1.0 {
+        format!("{:.0} cm", metres * 100.0)
+    } else {
+        format!("{:.1} m", metres)
+    }
+}
+
+/// Slider positions of a logarithmic slider.
+const LOG_SLIDER_STEPS: f32 = 1000.0;
+
+fn log_slider_position(value: i32, min: i32, max: i32) -> f32 {
+    let (value, min, max) = (value.clamp(min, max) as f32, min as f32, max as f32);
+    LOG_SLIDER_STEPS * (value / min).ln() / (max / min).ln()
+}
+
+fn log_slider_value(position: f32, min: i32, max: i32) -> i32 {
+    let (min_f, max_f) = (min as f32, max as f32);
+    ((min_f * (max_f / min_f).powf(position / LOG_SLIDER_STEPS)).round() as i32).clamp(min, max)
 }
 
 impl AppModel {
@@ -68,10 +95,25 @@ impl AppModel {
 
     /// Build mode toggle row (Auto/Manual)
     fn build_mode_toggle(&self) -> Element<'_, Message> {
-        let toggle = widget::segmented_button::horizontal(&self.exposure_mode_model)
+        let segmented = widget::segmented_button::horizontal(&self.exposure_mode_model)
             .button_alignment(Alignment::Center)
             .width(Length::Fill)
             .on_activate(Message::ExposureModeSelected);
+        // The segmented button finds its segment by the mouse cursor, which a
+        // finger does not move on a touchscreen: a tap switches between the
+        // two modes instead.
+        let is_manual = self
+            .exposure_settings
+            .as_ref()
+            .is_some_and(|s| s.mode == super::ExposureMode::Manual);
+        let toggle = TouchToggle::new(
+            segmented,
+            Some(Message::SetExposureMode(if is_manual {
+                super::ExposureMode::AperturePriority
+            } else {
+                super::ExposureMode::Manual
+            })),
+        );
 
         let reset_btn = widget::button::icon(widget::icon::from_name("edit-undo-symbolic"))
             .on_press(Message::ResetExposureSettings)
@@ -222,6 +264,16 @@ impl AppModel {
         F: 'a + Fn(i32) -> Message,
     {
         let current = current.unwrap_or(range.default);
+        if range.log {
+            let (min, max) = (range.min, range.max);
+            let slider = widget::slider(
+                0.0..=LOG_SLIDER_STEPS,
+                log_slider_position(current, min, max),
+                move |p| message_fn(log_slider_value(p, min, max)),
+            )
+            .width(Length::Fixed(widths.0));
+            return Self::build_control_row(label, format_value(current), widths.1, slider);
+        }
         let min = range.min as f32;
         let max = range.max as f32;
         let clamped = (current as f32).clamp(min, max);
@@ -325,7 +377,10 @@ impl AppModel {
                     .size(13)
                     .width(Length::Fixed(LABEL_WIDTH)),
             )
-            .push(widget::toggler(enabled).on_toggle(|_| Message::ToggleAutoExposurePriority))
+            .push(TouchToggle::new(
+                widget::toggler(enabled).on_toggle(|_| Message::ToggleAutoExposurePriority),
+                Some(Message::ToggleAutoExposurePriority),
+            ))
             .spacing(CONTROL_SPACING)
             .align_y(Alignment::Center)
             .width(Length::Shrink)
@@ -361,7 +416,11 @@ impl AppModel {
                     settings_data.and_then(|s| s.focus_absolute),
                     &controls.focus,
                     EXPOSURE_WIDTHS,
-                    integer_text,
+                    if controls.focus_dioptres {
+                        format_focus_distance
+                    } else {
+                        integer_text
+                    },
                     Message::SetFocusAbsolute,
                 ));
             }
@@ -381,7 +440,11 @@ impl AppModel {
                     .size(13)
                     .width(Length::Fixed(LABEL_WIDTH)),
             )
-            .push(widget::toggler(enabled).on_toggle(on_toggle))
+            // a finger does not move the mouse cursor the toggler tests
+            .push(TouchToggle::new(
+                widget::toggler(enabled).on_toggle(on_toggle),
+                Some(on_toggle(!enabled)),
+            ))
             .push(
                 widget::text(if enabled {
                     fl!("color-auto")
@@ -437,7 +500,11 @@ impl AppModel {
 
         widget::Row::new()
             .push(
-                widget::text(fl!("color-title"))
+                widget::text(if self.available_exposure_controls.has_any_image_controls() {
+                    fl!("color-title")
+                } else {
+                    fl!("color-white-balance")
+                })
                     .size(14)
                     .width(Length::Fill),
             )
@@ -590,6 +657,13 @@ mod tests {
         }
         assert_eq!(format_exposure_time(100), "1/100s");
         assert_eq!(format_exposure_time(5000), "0.5s");
+        assert_eq!(format_focus_distance(0), "∞");
+        assert_eq!(format_focus_distance(200), "50 cm");
+        assert_eq!(format_focus_distance(50), "2.0 m");
+        for value in [5, 40, 333, 10_000, 300_000] {
+            let p = log_slider_position(value, 5, 300_000);
+            assert!((log_slider_value(p, 5, 300_000) - value).abs() <= value / 100 + 1);
+        }
         assert_eq!(format_exposure_time(10000), "1.0s");
     }
 

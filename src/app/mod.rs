@@ -511,6 +511,8 @@ impl cosmic::Application for AppModel {
             device_orientation: None,
             location_enabled: tokio::sync::watch::Sender::new(geotag),
             location_fix: None,
+            long_exposure: None,
+            long_exposure_frame: false,
             window_controls: window_controls::WindowControls::default(),
             blur_frame_rotation: crate::backends::camera::types::SensorRotation::None,
             blur_frame_mirror: false,
@@ -1556,6 +1558,13 @@ impl cosmic::Application for AppModel {
             Subscription::none()
         };
 
+        // Long exposure countdown: no frames arrive while it is exposed
+        let long_exposure_sub = if self.long_exposure.is_some() {
+            cosmic::iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Noop)
+        } else {
+            Subscription::none()
+        };
+
         // Timer countdown animation subscription (30fps for smooth fade)
         let timer_animation_sub = if self.photo_timer_countdown.is_some() {
             cosmic::iced::time::every(std::time::Duration::from_millis(33))
@@ -1847,6 +1856,7 @@ impl cosmic::Application for AppModel {
             display_orientation_sub,
             device_orientation_sub,
             location_sub,
+            long_exposure_sub,
         ])
     }
 

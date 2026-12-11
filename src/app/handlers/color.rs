@@ -72,6 +72,10 @@ impl AppModel {
             settings.white_balance_auto = Some(new_value);
         }
 
+        if self.apply_libcamera_controls() {
+            return Task::none();
+        }
+
         let Some(device_path) = self.get_v4l2_device_path() else {
             return Task::none();
         };

@@ -323,6 +323,24 @@ pub struct CameraDevice {
     pub camera_location: Option<String>, // Camera location: "front", "back", or "external"
     pub libcamera_version: Option<String>, // libcamera version from GStreamer plugin
     pub lens_actuator_path: Option<String>, // V4L2 subdevice for lens focus control
+    /// Manual controls of a libcamera camera (exposure picker), if any
+    pub manual_controls: Option<ManualControlRanges>,
+}
+
+/// What a libcamera camera can be set to by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ManualControlRanges {
+    /// Exposure time in microseconds; the longest is limited by the
+    /// longest frame the camera allows (long exposures), at most 10 s
+    pub exposure_us: (u32, u32),
+    /// Analogue gain
+    pub analogue_gain: (f32, f32),
+    /// Exposure compensation in EV, if the camera has it
+    pub exposure_value: Option<(f32, f32)>,
+    /// Lens position in dioptres, if the camera has a focus lens
+    pub lens_dioptres: Option<(f32, f32)>,
+    /// Automatic white balance can be switched off (locked)
+    pub awb: bool,
 }
 
 impl CameraDevice {

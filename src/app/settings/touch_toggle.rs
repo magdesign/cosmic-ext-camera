@@ -10,7 +10,7 @@ use cosmic::iced::advanced::{
 };
 use cosmic::iced::{Element, Event, Length, Point, Rectangle, Size, mouse, touch};
 
-pub(super) struct TouchToggle<'a, Message, Theme, Renderer> {
+pub(crate) struct TouchToggle<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_tap: Option<Message>,
 }
@@ -21,7 +21,7 @@ struct State {
 }
 
 impl<'a, Message, Theme, Renderer> TouchToggle<'a, Message, Theme, Renderer> {
-    pub(super) fn new(
+    pub(crate) fn new(
         content: impl Into<Element<'a, Message, Theme, Renderer>>,
         on_tap: Option<Message>,
     ) -> Self {

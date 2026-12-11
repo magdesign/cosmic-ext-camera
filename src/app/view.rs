@@ -124,6 +124,10 @@ fn overlay_popup_padding(model: &AppModel) -> [f32; 4] {
     }
 }
 
+/// Width of a cell of the tools menu grid: the 56 px button, and room for
+/// a label like "White Balance" on one line.
+const TOOLS_GRID_CELL_WIDTH: f32 = 76.0;
+
 /// Flash icon SVG (lightning bolt)
 const FLASH_ICON: &[u8] = include_bytes!("../../resources/button_icons/flash.svg");
 const MOTION_PHOTO_ICON: &[u8] = include_bytes!("../../resources/button_icons/motion-photo.svg");
@@ -943,6 +947,10 @@ impl AppModel {
 
             if let Some(remaining) = self.photo_timer_countdown {
                 main_stack = main_stack.push(self.build_timer_overlay(remaining));
+            }
+
+            if let Some(remaining) = self.long_exposure_remaining() {
+                main_stack = main_stack.push(self.build_long_exposure_overlay(remaining));
             }
 
             main_stack.width(Length::Fill).height(Length::Fill).into()
@@ -1871,7 +1879,12 @@ impl AppModel {
         {
             buttons.push(self.build_tools_grid_button(
                 icon::from_name("applications-graphics-symbolic").symbolic(true),
-                fl!("tools-color"),
+                // Only white balance (libcamera cameras): name it so
+                if self.available_exposure_controls.has_any_image_controls() {
+                    fl!("tools-color")
+                } else {
+                    fl!("color-white-balance")
+                },
                 Message::ToggleColorPicker,
                 self.is_color_changed(),
             ));
@@ -2099,11 +2112,19 @@ impl AppModel {
                 .into()
         };
 
-        // Button with label below
+        // Button with label below, in a cell of fixed width: the grid's
+        // columns line up whatever the labels' lengths ("White Balance"),
+        // longer ones wrap.
         widget::Column::new()
             .push(button_element)
-            .push(widget::text(label).size(11))
+            .push(
+                widget::text(label)
+                    .size(11)
+                    .width(Length::Fill)
+                    .align_x(cosmic::iced::alignment::Horizontal::Center),
+            )
             .spacing(4)
+            .width(Length::Fixed(TOOLS_GRID_CELL_WIDTH))
             .align_x(Alignment::Center)
             .into()
     }
@@ -2328,6 +2349,40 @@ impl AppModel {
     /// Build the timer countdown overlay
     ///
     /// Shows large countdown number with fade effect during photo timer countdown.
+    /// Countdown of a long exposure photo: the seconds left to hold still.
+    fn build_long_exposure_overlay(&self, remaining: u64) -> Element<'_, Message> {
+        let style = |_theme: &cosmic::Theme| widget::container::Style {
+            // half transparent: the scene stays visible behind it
+            text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.5)),
+            ..Default::default()
+        };
+        let column = widget::column::with_capacity(2)
+            .align_x(Alignment::Center)
+            .spacing(8)
+            .push(
+                widget::container(
+                    widget::text(remaining.to_string())
+                        .size(140)
+                        .font(cosmic::font::bold()),
+                )
+                .style(style),
+            )
+            .push(
+            widget::container(
+                widget::text(fl!("long-exposure-hold-still"))
+                    .size(20)
+                    .font(cosmic::font::bold()),
+            )
+            .style(style),
+            );
+        widget::container(column)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(cosmic::iced::alignment::Horizontal::Center)
+            .align_y(cosmic::iced::alignment::Vertical::Center)
+            .into()
+    }
+
     fn build_timer_overlay(&self, remaining: u8) -> Element<'_, Message> {
         // Calculate fade opacity based on elapsed time since tick start
         // Opacity starts at 1.0 and fades to 0.0 over the second

@@ -163,6 +163,9 @@ pub struct ControlRange {
     pub step: i32,
     /// Default value
     pub default: i32,
+    /// Slider on a logarithmic scale (exposure times from 1/2000 s to
+    /// seconds)
+    pub log: bool,
 }
 
 impl ControlRange {
@@ -174,7 +177,14 @@ impl ControlRange {
             max,
             step: step.max(1),
             default,
+            log: false,
         }
+    }
+
+    /// The same range on a logarithmic slider (needs min >= 1).
+    pub fn log_scale(mut self) -> Self {
+        self.log = self.min >= 1 && self.max > self.min;
+        self
     }
 
     /// Create an unavailable control
@@ -240,6 +250,8 @@ pub struct AvailableExposureControls {
     // === Focus ===
     pub has_focus_auto: bool,
     pub focus: ControlRange,
+    /// Focus in 0.01 dioptres (libcamera LensPosition), shown as distance
+    pub focus_dioptres: bool,
 
     // === Privacy ===
     /// Whether privacy control is available (hardware privacy switch)
