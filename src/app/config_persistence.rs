@@ -30,6 +30,7 @@ macro_rules! preference_fields {
             photo_output_format,
             demosaic_method,
             motion_photo,
+            translate_target_language,
             save_burst_raw,
             raw_photo_development,
             burst_mode_setting,
