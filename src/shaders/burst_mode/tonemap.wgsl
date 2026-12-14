@@ -21,7 +21,7 @@ struct TonemapParams {
     highlight_compress: f32, // 0.0 - 1.0, highlight compression
     gamma: f32,              // Output gamma (typically 2.2 for sRGB)
     dither_strength: f32,    // Dithering strength (typically 1.0/255.0)
-    avg_brightness: f32,     // Scene average brightness for adaptive gamma (HDR+ Section 6)
+    avg_brightness: f32,     // Scene average brightness (the CPU scales shadow_boost by it)
     // The image is processed in horizontal strips so that no buffer binding
     // exceeds the device limit (128 MiB on Adreno 630 = 12 MP RGBA f32).
     row_offset: u32,         // First image row of this strip
@@ -229,7 +229,6 @@ fn soft_clip(x: f32) -> f32 {
     return 1.0 + (1.0 - exp(-2.0 * (x - 1.0))) * 0.5;
 }
 
-// Linear to sRGB gamma conversion
 // Linear level where the highlight shoulder of a darker RAW burst starts.
 const SHOULDER_KNEE: f32 = 0.6;
 
@@ -246,13 +245,6 @@ fn exposure_shoulder(x: vec3<f32>, gain: f32) -> vec3<f32> {
     let tw = (gain - SHOULDER_KNEE) / span;
     let rolled = vec3(SHOULDER_KNEE) + span * t * (vec3(1.0) + t / (tw * tw)) / (vec3(1.0) + t);
     return select(y, rolled, y > vec3(SHOULDER_KNEE));
-}
-
-fn linear_to_srgb(x: f32) -> f32 {
-    if (x <= 0.0031308) {
-        return x * 12.92;
-    }
-    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
 //=============================================================================
@@ -313,30 +305,14 @@ fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_b = soft_clip(mapped_lum);
     }
 
-    // Apply adaptive gamma correction (HDR+ Section 6)
-    // For bright scenes (avg_brightness > 0.4), input is likely already gamma-encoded
-    // from PNG/DNG files, so skip or reduce gamma to avoid over-brightening
-    var final_r: f32;
-    var final_g: f32;
-    var final_b: f32;
-
-    if (params.avg_brightness > 0.4) {
-        // Bright scene: skip gamma, input appears already gamma-encoded
-        final_r = out_r;
-        final_g = out_g;
-        final_b = out_b;
-    } else if (params.avg_brightness > 0.2) {
-        // Medium scene: blend between linear and gamma-corrected
-        let gamma_blend = (0.4 - params.avg_brightness) / 0.2; // 0 at 0.4, 1 at 0.2
-        final_r = mix(out_r, linear_to_srgb(out_r), gamma_blend);
-        final_g = mix(out_g, linear_to_srgb(out_g), gamma_blend);
-        final_b = mix(out_b, linear_to_srgb(out_b), gamma_blend);
-    } else {
-        // Dark scene: full gamma correction (input is linear)
-        final_r = linear_to_srgb(out_r);
-        final_g = linear_to_srgb(out_g);
-        final_b = linear_to_srgb(out_b);
-    }
+    // No gamma here: this path only gets gamma-encoded frames (the camera
+    // ISP's RGBA output, PNG files), so they are encoded already. It used
+    // to encode dark scenes (average below 0.4) once more, taking them for
+    // linear: dark HDR photos came out far brighter than the scene, with
+    // their colour noise lifted into pink speckle.
+    var final_r = out_r;
+    var final_g = out_g;
+    var final_b = out_b;
 
     // Apply blue noise dithering to prevent banding
     // Uses triangular-PDF dither with decorrelated RGB channels
