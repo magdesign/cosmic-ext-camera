@@ -70,9 +70,16 @@ impl AppModel {
             );
         }
 
-        // Native builds retain file pre-selection through FileManager1.
+        // Native builds open the latest media file in its default application
+        // (the image viewer for photos, the video player for videos).
         if let Some(ref path) = self.last_media_path {
-            info!(path = %path, "Opening gallery with file pre-selected");
+            info!(path = %path, "Opening latest media file in its default application");
+            match open::that_detached(path) {
+                Ok(()) => return Task::none(),
+                Err(e) => {
+                    error!(error = %e, path = %path, "Failed to open latest media file");
+                }
+            }
             if Self::show_in_file_manager(path).is_ok() {
                 return Task::none();
             }
