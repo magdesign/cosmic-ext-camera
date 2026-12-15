@@ -214,27 +214,53 @@ impl QrAction {
         let mut security = WifiSecurity::None;
         let mut hidden = false;
 
-        // Remove WIFI: prefix and trailing ;;
+        // Format: WIFI:T:WPA;S:network;P:password;H:true;;
+        // A backslash escapes the next character (\; \: \, \\ \"), so
+        // fields are split on unescaped ';' only, then unescaped
         let content = content.strip_prefix("WIFI:").unwrap_or(content);
-        let content = content.trim_end_matches(';');
-
-        // Parse fields (format: T:WPA;S:network;P:password;H:true)
-        for part in content.split(';') {
-            if let Some((key, value)) = part.split_once(':') {
-                // Handle escaped characters in values
-                let value = value
-                    .replace("\\;", ";")
-                    .replace("\\:", ":")
-                    .replace("\\\\", "\\")
-                    .replace("\\,", ",");
-
-                match key {
-                    "S" => ssid = value,
-                    "P" => password = Some(value),
-                    "T" => security = WifiSecurity::parse(&value),
-                    "H" => hidden = value.eq_ignore_ascii_case("true"),
-                    _ => {}
+        let mut fields: Vec<(String, String)> = Vec::new();
+        let mut key = String::new();
+        let mut value = String::new();
+        let mut in_value = false;
+        let mut chars = content.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if in_value {
+                            value.push(next)
+                        } else {
+                            key.push(next)
+                        }
+                    }
                 }
+                ';' => {
+                    if in_value || !key.is_empty() {
+                        fields.push((std::mem::take(&mut key), std::mem::take(&mut value)));
+                    }
+                    in_value = false;
+                }
+                ':' if !in_value => in_value = true,
+                _ => {
+                    if in_value {
+                        value.push(c)
+                    } else {
+                        key.push(c)
+                    }
+                }
+            }
+        }
+        if in_value || !key.is_empty() {
+            fields.push((key, value));
+        }
+
+        for (key, value) in fields {
+            match key.as_str() {
+                "S" => ssid = value,
+                "P" => password = Some(value),
+                "T" => security = WifiSecurity::parse(&value),
+                "H" => hidden = value.eq_ignore_ascii_case("true"),
+                _ => {}
             }
         }
 
@@ -447,6 +473,36 @@ mod tests {
             QrAction::Wifi { hidden, .. } => {
                 assert!(hidden);
             }
+            _ => panic!("Expected Wifi action"),
+        }
+    }
+
+    #[test]
+    fn test_parse_wifi_escaped_characters() {
+        let action = QrAction::parse(r#"WIFI:T:WPA;S:Caf\;e \"Net\";P:pa\;ss\:wo\\rd\,x;;"#);
+        match action {
+            QrAction::Wifi { ssid, password, .. } => {
+                assert_eq!(ssid, "Caf;e \"Net\"");
+                assert_eq!(password, Some(r"pa;ss:wo\rd,x".to_string()));
+            }
+            _ => panic!("Expected Wifi action"),
+        }
+    }
+
+    #[test]
+    fn test_parse_wifi_open_and_colon_in_password() {
+        match QrAction::parse("WIFI:S:Guest;T:nopass;;") {
+            QrAction::Wifi {
+                security, password, ..
+            } => {
+                assert_eq!(security, WifiSecurity::None);
+                assert_eq!(password, None);
+            }
+            _ => panic!("Expected Wifi action"),
+        }
+        // an unescaped ':' inside a value is kept (only the first one splits)
+        match QrAction::parse("WIFI:S:Home;T:WPA;P:a:b;;") {
+            QrAction::Wifi { password, .. } => assert_eq!(password, Some("a:b".to_string())),
             _ => panic!("Expected Wifi action"),
         }
     }

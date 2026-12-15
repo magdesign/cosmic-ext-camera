@@ -7,7 +7,12 @@ use std::collections::HashMap;
 use tracing::{error, info};
 use zbus::{ObjectPath, OwnedObjectPath, Variant};
 
-/// Connect to a WiFi network using NetworkManager's D-Bus API
+/// The magi network menu: when it is installed, Wi-Fi QR codes connect
+/// through it, so a scanned network behaves like one picked in the menu
+/// (saved connections reused, wrong passwords removed, same notifications)
+const MAGI_NETWORK_MENU: &str = "magi_menu_networks.sh";
+
+/// Connect to a WiFi network from a QR code
 ///
 /// # Arguments
 /// * `ssid` - The network SSID
@@ -15,6 +20,112 @@ use zbus::{ObjectPath, OwnedObjectPath, Variant};
 /// * `security` - Security type (e.g., "WPA", "WPA2", "WPA3", "WEP", "OPEN")
 /// * `hidden` - Whether the network is hidden
 pub async fn connect_wifi(
+    ssid: String,
+    password: Option<String>,
+    security: String,
+    hidden: bool,
+) -> Result<(), String> {
+    if let Some(menu) = find_in_path(MAGI_NETWORK_MENU) {
+        return connect_wifi_magi(&menu, &ssid, password.as_deref(), &security, hidden).await;
+    }
+    let result = connect_wifi_dbus(ssid.clone(), password, security, hidden).await;
+    match &result {
+        Ok(()) => notify(&format!("Connected to {ssid}"), "").await,
+        Err(e) => notify(&format!("Connecting to {ssid} failed"), e).await,
+    }
+    result
+}
+
+fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|dir| std::path::Path::new(dir).join(name))
+        .find(|path| path.is_file())
+}
+
+/// Security as the magi menu takes it (nmcli style; "nopass" = open)
+fn magi_security(security: &str) -> &'static str {
+    match security.to_uppercase().as_str() {
+        "OPEN" | "NOPASS" | "NONE" | "" => "nopass",
+        "WEP" => "WEP",
+        "WPA3" | "SAE" => "WPA3",
+        "ENTERPRISE" | "WPA-EAP" => "WPA2 802.1X",
+        _ => "WPA2",
+    }
+}
+
+/// `magi_menu_networks.sh connectwifi SSID SECURITY [hidden]`, with the
+/// password in MAGI_WIFI_PASSWORD (arguments are visible to every process).
+/// The menu shows the notifications itself.
+async fn connect_wifi_magi(
+    menu: &std::path::Path,
+    ssid: &str,
+    password: Option<&str>,
+    security: &str,
+    hidden: bool,
+) -> Result<(), String> {
+    info!(ssid = %ssid, menu = %menu.display(), "Connecting to WiFi via the magi network menu");
+    let mut command = tokio::process::Command::new(menu);
+    command
+        .arg("connectwifi")
+        .arg(ssid)
+        .arg(magi_security(security));
+    if hidden {
+        command.arg("hidden");
+    }
+    match password {
+        Some(p) if !p.is_empty() => command.env("MAGI_WIFI_PASSWORD", p),
+        _ => command.env_remove("MAGI_WIFI_PASSWORD"),
+    };
+    let status = command
+        .status()
+        .await
+        .map_err(|e| format!("Could not run {}: {}", menu.display(), e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        error!(ssid = %ssid, %status, "magi network menu could not connect");
+        Err(format!("{MAGI_NETWORK_MENU} failed: {status}"))
+    }
+}
+
+/// Desktop notification (org.freedesktop.Notifications); errors only logged
+async fn notify(summary: &str, body: &str) {
+    let result: Result<(), zbus::Error> = async {
+        let connection = zbus::Connection::session().await?;
+        let hints: HashMap<&str, Variant> = HashMap::new();
+        connection
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "Camera",
+                    0u32,
+                    "",
+                    summary,
+                    body,
+                    Vec::<&str>::new(),
+                    hints,
+                    5000i32,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        error!(error = %e, "Could not show a notification");
+    }
+}
+
+/// Connect through NetworkManager's D-Bus API (no magi menu, e.g. flatpak):
+/// saved connections of the same SSID are replaced by the QR code's settings,
+/// so scanning again does not pile up duplicates, and the result is the
+/// final state of the activation, not just its start
+async fn connect_wifi_dbus(
     ssid: String,
     password: Option<String>,
     security: String,
@@ -32,6 +143,19 @@ pub async fn connect_wifi(
     let connection = zbus::Connection::system()
         .await
         .map_err(|e| format!("Failed to connect to system D-Bus: {}", e))?;
+
+    for old in saved_connections_for_ssid(&connection, ssid.as_bytes()).await {
+        info!(connection = %old, ssid = %ssid, "Replacing saved WiFi connection");
+        let _ = connection
+            .call_method(
+                Some("org.freedesktop.NetworkManager"),
+                old.as_str(),
+                Some("org.freedesktop.NetworkManager.Settings.Connection"),
+                "Delete",
+                &(),
+            )
+            .await;
+    }
 
     // Build connection settings
     let settings = build_connection_settings(&ssid, password.as_deref(), &security, hidden);
@@ -59,21 +183,107 @@ pub async fn connect_wifi(
         )
         .await;
 
-    match result {
-        Ok((connection_path, active_connection_path)) => {
-            info!(
-                connection = %connection_path,
-                active = %active_connection_path,
-                ssid = %ssid,
-                "WiFi connection activated successfully"
-            );
-            Ok(())
-        }
-        Err(e) => {
-            error!(ssid = %ssid, error = %e, "Failed to activate WiFi connection");
-            Err(format!("Failed to connect to WiFi: {}", e))
+    let (connection_path, active_connection_path) = result.map_err(|e| {
+        error!(ssid = %ssid, error = %e, "Failed to activate WiFi connection");
+        format!("Failed to connect to WiFi: {}", e)
+    })?;
+
+    if wait_activated(&connection, &active_connection_path).await {
+        info!(connection = %connection_path, ssid = %ssid, "WiFi connection activated successfully");
+        Ok(())
+    } else {
+        // like the magi menu: a failed connection (wrong password) is not kept
+        let _ = connection
+            .call_method(
+                Some("org.freedesktop.NetworkManager"),
+                connection_path.as_str(),
+                Some("org.freedesktop.NetworkManager.Settings.Connection"),
+                "Delete",
+                &(),
+            )
+            .await;
+        error!(ssid = %ssid, "WiFi connection did not come up");
+        Err(
+            "The network did not accept the connection (wrong password or out of range)"
+                .to_string(),
+        )
+    }
+}
+
+/// Saved NetworkManager connections whose Wi-Fi SSID is `ssid`
+async fn saved_connections_for_ssid(
+    connection: &zbus::Connection,
+    ssid: &[u8],
+) -> Vec<OwnedObjectPath> {
+    let Ok(reply) = connection
+        .call_method(
+            Some("org.freedesktop.NetworkManager"),
+            "/org/freedesktop/NetworkManager/Settings",
+            Some("org.freedesktop.NetworkManager.Settings"),
+            "ListConnections",
+            &(),
+        )
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(paths) = reply.body().deserialize::<Vec<OwnedObjectPath>>() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for path in paths {
+        let Ok(reply) = connection
+            .call_method(
+                Some("org.freedesktop.NetworkManager"),
+                path.as_str(),
+                Some("org.freedesktop.NetworkManager.Settings.Connection"),
+                "GetSettings",
+                &(),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Ok(settings) = reply
+            .body()
+            .deserialize::<HashMap<String, HashMap<String, zbus::OwnedVariant>>>()
+        else {
+            continue;
+        };
+        let same = settings
+            .get("802-11-wireless")
+            .and_then(|w| w.get("ssid"))
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| Vec::<u8>::try_from(v).ok())
+            .is_some_and(|saved| saved == ssid);
+        if same {
+            found.push(path);
         }
     }
+    found
+}
+
+/// Waits (up to 45 s) until an active connection is activated (true) or
+/// deactivated / gone (false). States: 2 = activated, 3/4 = deactivating/ed
+async fn wait_activated(connection: &zbus::Connection, active: &OwnedObjectPath) -> bool {
+    let Ok(proxy) = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.NetworkManager",
+        active.as_str(),
+        "org.freedesktop.NetworkManager.Connection.Active",
+    )
+    .await
+    else {
+        return false;
+    };
+    for _ in 0..90 {
+        match proxy.get_property::<u32>("State").await {
+            Ok(2) => return true,
+            Ok(3) | Ok(4) | Err(_) => return false,
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
+    }
+    false
 }
 
 /// Build the connection settings dictionary for NetworkManager
@@ -194,6 +404,14 @@ async fn find_wifi_device(connection: &zbus::Connection) -> Result<OwnedObjectPa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn magi_security_names() {
+        assert_eq!(magi_security("Open"), "nopass");
+        assert_eq!(magi_security("WPA/WPA2"), "WPA2");
+        assert_eq!(magi_security("WPA3"), "WPA3");
+        assert_eq!(magi_security("WEP"), "WEP");
+    }
 
     #[test]
     fn connection_settings_keep_network_manager_wire_types() {
