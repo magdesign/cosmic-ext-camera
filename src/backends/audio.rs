@@ -223,11 +223,20 @@ impl PulseClient {
 
 /// Choose a capture level that reaches hardware unity without asking the
 /// source for analogue or software amplification above 0 dB.
-fn safe_recording_volume(base_volume: Volume) -> Volume {
-    if base_volume == Volume::MUTED || base_volume.as_u32() > Volume::NORM.as_u32() {
+///
+/// Never goes below the `current` level: hardware unity can be the lowest
+/// step of the microphone amplifier. On the WCD934x codec (SDM845 phones) it
+/// is, about 30 dB below the level that speech needs.
+fn safe_recording_volume(base_volume: Volume, current: Volume) -> Volume {
+    let unity = if base_volume == Volume::MUTED || base_volume.as_u32() > Volume::NORM.as_u32() {
         Volume::NORM
     } else {
         base_volume
+    };
+    if current.as_u32() > unity.as_u32() {
+        current
+    } else {
+        unity
     }
 }
 
@@ -238,8 +247,9 @@ fn safe_recording_volume(base_volume: Volume) -> Volume {
 /// built-in mic's hardware-unity level at ~32%. Raising that source to 100%
 /// applies roughly 30 dB of analogue capture gain and clips loud recordings
 /// before the application's limiter can protect them. PulseAudio exposes the
-/// hardware 0 dB point as `base_volume`, so recording uses that level (capped
-/// at normal volume) and leaves loudness shaping to the digital dynamics chain.
+/// hardware 0 dB point as `base_volume`, so recording raises the source to that
+/// level (capped at normal volume) and leaves loudness shaping to the digital
+/// dynamics chain. A source that is set higher keeps its volume.
 ///
 /// Best-effort: if the PA socket isn't reachable or the source doesn't
 /// exist, the guard is a no-op (logged as debug) — recording still proceeds.
@@ -253,8 +263,8 @@ pub struct PulseSourceVolumeGuard {
 }
 
 impl PulseSourceVolumeGuard {
-    /// Query the source's current volume, set every channel to the source's
-    /// safe hardware-unity level,
+    /// Query the source's current volume, raise every channel that is below
+    /// the source's safe hardware-unity level to it,
     /// and return a guard that restores the originals on drop. `None` if
     /// `device` is empty (caller picked the PA default source — we don't
     /// second-guess the default's volume) or if PA can't be reached.
@@ -271,7 +281,10 @@ impl PulseSourceVolumeGuard {
             return None;
         }
 
-        let target = safe_recording_volume(info.base_volume);
+        let mut adjusted = ChannelVolume::empty();
+        for &current in original.channels() {
+            adjusted.push(safe_recording_volume(info.base_volume, current));
+        }
         info!(
             device,
             previous_db = original
@@ -280,15 +293,15 @@ impl PulseSourceVolumeGuard {
                 .map(|v| v.to_db())
                 .unwrap_or(f32::NEG_INFINITY),
             base_db = info.base_volume.to_db(),
-            target_db = target.to_db(),
+            target_db = adjusted
+                .channels()
+                .first()
+                .map(|v| v.to_db())
+                .unwrap_or(f32::NEG_INFINITY),
             channels,
             "Normalising PA source volume for recording"
         );
 
-        let mut adjusted = ChannelVolume::empty();
-        for _ in 0..channels {
-            adjusted.push(target);
-        }
         if !client.set_source_volume(device, adjusted) {
             warn!(
                 device,
@@ -687,19 +700,39 @@ mod tests {
     fn recording_gain_uses_the_hardware_zero_db_level() {
         let hardware_zero_db = Volume::from_u32_clamped(20_724);
 
-        assert_eq!(safe_recording_volume(hardware_zero_db), hardware_zero_db);
+        assert_eq!(
+            safe_recording_volume(hardware_zero_db, Volume::MUTED),
+            hardware_zero_db
+        );
+    }
+
+    #[test]
+    fn recording_gain_never_lowers_the_microphone() {
+        // OnePlus 6: base volume 83 %, which is step 0 of 20 of the amplifier
+        let hardware_zero_db = Volume::from_u32_clamped(54_094);
+
+        assert_eq!(
+            safe_recording_volume(hardware_zero_db, Volume::NORM),
+            Volume::NORM
+        );
     }
 
     #[test]
     fn recording_gain_uses_unity_when_the_base_level_is_unknown() {
-        assert_eq!(safe_recording_volume(Volume::MUTED), Volume::NORM);
+        assert_eq!(
+            safe_recording_volume(Volume::MUTED, Volume::MUTED),
+            Volume::NORM
+        );
     }
 
     #[test]
     fn recording_gain_never_amplifies_above_unity() {
         let amplified = Volume::from_linear(2.0);
 
-        assert_eq!(safe_recording_volume(amplified), Volume::NORM);
+        assert_eq!(
+            safe_recording_volume(amplified, Volume::MUTED),
+            Volume::NORM
+        );
     }
 
     #[test]
