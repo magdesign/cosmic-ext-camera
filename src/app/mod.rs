@@ -595,6 +595,7 @@ impl cosmic::Application for AppModel {
             last_bug_report_path: None,
             last_media_path: None,
             pending_close: false,
+            gallery_opened_at: None,
             gallery_thumbnail: None,
             picker_selected_resolution: None,
             pending_hotplug_switch: None,

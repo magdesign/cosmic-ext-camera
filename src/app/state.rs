@@ -867,6 +867,8 @@ pub struct AppModel {
     /// (`handle_recording_stopped` / `handle_timelapse_assembly_complete`)
     /// check this flag and exit the process once the file is finalized.
     pub pending_close: bool,
+    /// When the gallery button last opened something, to ignore a double tap
+    pub gallery_opened_at: Option<Instant>,
     /// Latest gallery thumbnail (cached)
     pub gallery_thumbnail: Option<crate::storage::GalleryThumbnailData>,
     /// Currently selected resolution in the picker (width for grouping)

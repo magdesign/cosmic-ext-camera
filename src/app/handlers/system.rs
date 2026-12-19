@@ -7,6 +7,7 @@
 
 use crate::app::state::{AppModel, FilterType, Message, RecordingState};
 use cosmic::Task;
+use std::time::{Duration, Instant};
 use tracing::{error, info};
 
 fn file_manager_dbus_args(file_uri: &str) -> Vec<String> {
@@ -22,6 +23,14 @@ fn file_manager_dbus_args(file_uri: &str) -> Vec<String> {
         "string:".to_string(),
     ]
     .into()
+}
+
+/// How long the gallery button ignores further taps. The viewer or player
+/// needs a moment to appear, and every tap would start another one.
+const GALLERY_REOPEN_DELAY: Duration = Duration::from_secs(2);
+
+fn is_repeated_gallery_tap(opened_at: Option<Instant>, now: Instant) -> bool {
+    opened_at.is_some_and(|at| now.duration_since(at) < GALLERY_REOPEN_DELAY)
 }
 
 fn portal_gallery_item(running_in_flatpak: bool, last_media_path: Option<&str>) -> Option<&str> {
@@ -48,7 +57,14 @@ impl AppModel {
     // Gallery Handlers
     // =========================================================================
 
-    pub(crate) fn handle_open_gallery(&self) -> Task<cosmic::Action<Message>> {
+    pub(crate) fn handle_open_gallery(&mut self) -> Task<cosmic::Action<Message>> {
+        let now = Instant::now();
+        if is_repeated_gallery_tap(self.gallery_opened_at, now) {
+            info!("Gallery was just opened, ignoring the repeated tap");
+            return Task::none();
+        }
+        self.gallery_opened_at = Some(now);
+
         let running_in_flatpak = std::env::var_os("FLATPAK_ID").is_some();
 
         // OpenDirectory accepts the latest media file itself, then opens its
@@ -1289,7 +1305,24 @@ fn frame_metadata_to_json(
 
 #[cfg(test)]
 mod tests {
-    use super::{file_manager_dbus_args, portal_gallery_item};
+    use super::{
+        GALLERY_REOPEN_DELAY, file_manager_dbus_args, is_repeated_gallery_tap, portal_gallery_item,
+    };
+
+    #[test]
+    fn double_tap_on_the_gallery_button_opens_it_once() {
+        let first = std::time::Instant::now();
+
+        assert!(!is_repeated_gallery_tap(None, first));
+        assert!(is_repeated_gallery_tap(
+            Some(first),
+            first + GALLERY_REOPEN_DELAY / 4
+        ));
+        assert!(!is_repeated_gallery_tap(
+            Some(first),
+            first + GALLERY_REOPEN_DELAY
+        ));
+    }
 
     #[test]
     fn gallery_updates_keep_payload_identity_and_last_path_when_cleared() {
