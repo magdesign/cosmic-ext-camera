@@ -513,6 +513,7 @@ impl cosmic::Application for AppModel {
             location_fix: None,
             long_exposure: None,
             long_exposure_frame: false,
+            long_exposure_still: None,
             window_controls: window_controls::WindowControls::default(),
             blur_frame_rotation: crate::backends::camera::types::SensorRotation::None,
             blur_frame_mirror: false,

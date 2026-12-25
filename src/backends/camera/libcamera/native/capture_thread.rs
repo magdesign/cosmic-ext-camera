@@ -1358,6 +1358,7 @@ fn run_capture_loop(
     // The software ISP runs its statistics (and with them AWB) on every 4th
     // frame only, so ColourGains is missing from the other frames' metadata.
     let mut last_colour_gains = None;
+    let mut last_completed: Option<Instant> = None;
     let mut last_colour_temperature = None;
     let capture_copy_pool = FrameDataPool::new(CAPTURE_COPY_POOL_CACHE_CAPACITY);
 
@@ -1405,6 +1406,9 @@ fn run_capture_loop(
         }
 
         let captured_at = Instant::now();
+        // Time since the frame before: a long exposure shows as a long gap.
+        let frame_gap = last_completed.map(|last| captured_at.duration_since(last));
+        last_completed = Some(captured_at);
         let frame_num = params.preview_frame_count.fetch_add(1, Ordering::Relaxed);
 
         // Extract per-frame metadata
@@ -1587,6 +1591,7 @@ fn run_capture_loop(
         // Process raw buffer only when still capture is requested (multistream only).
         if is_multistream
             && let Some(ticket) = params.still_capture.pending()
+            && params.still_capture.accepts_gap(frame_gap)
             && let Some(sr) = stream_raw
         {
             let raw_pf = formats.raw_pixel_format.unwrap_or(PixelFormat::BayerRGGB);

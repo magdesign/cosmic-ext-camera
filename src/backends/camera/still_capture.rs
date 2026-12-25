@@ -12,6 +12,9 @@ struct State {
     generation: u64,
     active: Option<StillTicket>,
     frame: Option<CameraFrame>,
+    /// The request is for the frame of a long exposure: only a frame that
+    /// arrives this long after the frame before it answers the request.
+    min_gap: Option<std::time::Duration>,
 }
 
 #[derive(Default)]
@@ -29,6 +32,30 @@ pub(crate) struct StillRequest {
 impl StillCapture {
     /// Atomically supersede the old request AND any unconsumed completed frame.
     pub(crate) fn request(self: &Arc<Self>) -> StillRequest {
+        self.request_with(None)
+    }
+
+    /// A request for the frame of a long exposure. The frames taken before
+    /// it, still with the preview exposure, follow each other quickly and
+    /// are passed over: the one that arrives `min_gap` after the frame
+    /// before it is the long exposure.
+    pub(crate) fn request_after_gap(
+        self: &Arc<Self>,
+        min_gap: std::time::Duration,
+    ) -> StillRequest {
+        self.request_with(Some(min_gap))
+    }
+
+    /// Whether a frame that arrived `gap` after the frame before it may
+    /// answer the pending request.
+    pub(crate) fn accepts_gap(&self, gap: Option<std::time::Duration>) -> bool {
+        match self.state.lock().unwrap().min_gap {
+            None => true,
+            Some(min_gap) => gap.is_some_and(|gap| gap >= min_gap),
+        }
+    }
+
+    fn request_with(self: &Arc<Self>, min_gap: Option<std::time::Duration>) -> StillRequest {
         let mut state = self.state.lock().unwrap();
         state.generation = state
             .generation
@@ -37,6 +64,7 @@ impl StillCapture {
         let ticket = StillTicket(state.generation);
         state.active = Some(ticket);
         state.frame = None;
+        state.min_gap = min_gap;
         drop(state);
         self.notify.notify_waiters();
         StillRequest {
@@ -72,6 +100,7 @@ impl StillCapture {
         let mut state = self.state.lock().unwrap();
         state.active = None;
         state.frame = None;
+        state.min_gap = None;
         drop(state);
         self.notify.notify_waiters();
     }
@@ -115,6 +144,7 @@ impl Drop for StillRequest {
         if state.active == Some(self.ticket) {
             state.active = None;
             state.frame = None;
+            state.min_gap = None;
         }
     }
 }
@@ -124,6 +154,20 @@ mod tests {
     use super::*;
     use futures::FutureExt;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn long_exposure_request_waits_for_the_gap() {
+        let capture = Arc::new(StillCapture::default());
+        let request = capture.request_after_gap(Duration::from_secs(2));
+        assert!(capture.pending().is_some());
+        assert!(!capture.accepts_gap(None));
+        assert!(!capture.accepts_gap(Some(Duration::from_millis(66))));
+        assert!(capture.accepts_gap(Some(Duration::from_millis(2100))));
+        drop(request);
+        // an ordinary request takes any frame
+        let _request = capture.request();
+        assert!(capture.accepts_gap(None));
+    }
 
     fn frame(value: u8) -> CameraFrame {
         CameraFrame {

@@ -259,6 +259,7 @@ impl AppModel {
             self.color_settings = Some(Default::default());
             self.exposure_control.set_user(Default::default());
             self.long_exposure = None;
+            self.long_exposure_still = None;
         }
 
         // Re-query exposure controls for the new camera

@@ -79,6 +79,9 @@ async fn run_photo_save(
 /// A frame that arrives this part of the long exposure time after the frame
 /// before was exposed that long.
 const LONG_EXPOSURE_GAP: f32 = 0.9;
+/// The same for the RAW frame the capture thread keeps: a little less, so
+/// that it has the frame whenever the preview's frame passes the test above.
+const LONG_EXPOSURE_RAW_GAP: f32 = 0.8;
 
 /// The countdown is shown for long exposures from this on.
 const COUNTDOWN_MIN_EXPOSURE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -301,6 +304,15 @@ impl AppModel {
         {
             if self.long_exposure.is_none() {
                 info!(?target, "Long exposure photo started");
+                // The RAW frame of the long exposure is asked for now: it
+                // is told from the preview's frames by the time it takes.
+                if self.is_current_camera_multistream() {
+                    let exposure = std::time::Duration::from_micros(target.exposure_us);
+                    self.long_exposure_still = Some(
+                        self.still_capture
+                            .request_after_gap(exposure.mul_f32(LONG_EXPOSURE_RAW_GAP)),
+                    );
+                }
                 self.exposure_control.set_manual_once(target);
                 let now = std::time::Instant::now();
                 self.long_exposure = Some(crate::app::state::LongExposureCapture {
@@ -488,8 +500,12 @@ impl AppModel {
         info!("Capturing photo from raw stream (multistream mode)...");
         self.is_capturing = true;
 
-        // Request a still capture from the raw stream
-        let still_request = self.still_capture.request();
+        // Request a still capture from the raw stream. A long exposure has
+        // asked for its frame on the shutter already.
+        let still_request = self
+            .long_exposure_still
+            .take()
+            .unwrap_or_else(|| self.still_capture.request());
         let preview_frame = self.current_frame.as_ref().map(Arc::clone);
         let save_dir = crate::app::get_photo_directory(&self.config.save_folder_name);
         let filter_type = self.selected_filter;
@@ -1273,11 +1289,13 @@ impl AppModel {
             self.long_exposure_frame = true;
             let task = self.capture_photo_with_frame(Some(Arc::clone(frame)));
             self.long_exposure_frame = false;
+            self.long_exposure_still = None;
             return Some(task);
         }
         if long.pressed.elapsed() > exposure * 3 + std::time::Duration::from_secs(10) {
             warn!(?gap, "Long exposure frame did not come, photo given up");
             self.long_exposure = None;
+            self.long_exposure_still = None;
             return None;
         }
         // a frame still taken with the preview exposure: the long exposure

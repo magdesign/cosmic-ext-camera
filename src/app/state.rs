@@ -731,6 +731,12 @@ pub struct AppModel {
     pub long_exposure: Option<LongExposureCapture>,
     /// The frame of a long exposure is being captured
     pub long_exposure_frame: bool,
+    /// With a RAW stream: the request for the RAW frame of the long
+    /// exposure, made on the shutter so that the capture thread keeps that
+    /// very frame. A request made once the frame has arrived would get a
+    /// later one, taken with the preview exposure again.
+    pub(crate) long_exposure_still:
+        Option<crate::backends::camera::still_capture::StillRequest>,
     /// Location switched on (the satellite button): followed by the
     /// location backend while true.
     pub location_enabled: tokio::sync::watch::Sender<bool>,
