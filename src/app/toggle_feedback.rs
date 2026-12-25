@@ -616,7 +616,9 @@ impl AppModel {
                 self.config.motion_photo,
             ),
             ToggleKind::Hdr => (
-                if self.would_use_burst_mode() {
+                if self.hdr_blocked_by_manual_exposure() {
+                    fl!("toggle-hdr-manual")
+                } else if self.would_use_burst_mode() {
                     fl!("toggle-hdr-on")
                 } else {
                     fl!("toggle-hdr-off")

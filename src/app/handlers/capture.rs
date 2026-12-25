@@ -207,6 +207,14 @@ impl AppModel {
         self.config_persistence.save(handler, &self.config);
     }
 
+    /// A manual exposure (night shots) is taken as set: the HDR burst would
+    /// replace it with its own, darker one, so there is no HDR with it. A
+    /// long exposure is not among the preview's settings (the preview stays
+    /// automatic), so the picker is asked as well.
+    pub(crate) fn hdr_blocked_by_manual_exposure(&self) -> bool {
+        self.exposure_control.user().manual_exposure() || self.manual_exposure_target().is_some()
+    }
+
     /// Check if burst mode would be triggered based on current scene brightness
     ///
     /// Returns true if Auto mode would use more than 1 frame (actual burst capture)
@@ -219,9 +227,7 @@ impl AppModel {
             return false;
         }
 
-        // A manual exposure (night shots) is taken as set: the burst would
-        // replace it with its own, darker one.
-        if self.exposure_control.user().manual_exposure() {
+        if self.hdr_blocked_by_manual_exposure() {
             return false;
         }
 
@@ -1343,6 +1349,11 @@ impl AppModel {
 
     pub(crate) fn handle_toggle_burst_mode(&mut self) -> Task<cosmic::Action<Message>> {
         use crate::config::BurstModeSetting;
+
+        // No HDR with a manual exposure: say so, and leave the setting alone.
+        if self.hdr_blocked_by_manual_exposure() {
+            return self.show_toggle_feedback(crate::app::toggle_feedback::ToggleKind::Hdr);
+        }
 
         // Track if config changed (need to save)
         let mut config_changed = false;

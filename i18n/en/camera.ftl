@@ -34,6 +34,8 @@ toggle-motion-on = MOTION ON
 toggle-motion-off = MOTION OFF
 toggle-hdr-on = HDR ON
 toggle-hdr-off = HDR OFF
+# Shown when the HDR button is tapped while the exposure is set by hand.
+toggle-hdr-manual = HDR OFF: MANUAL EXPOSURE
 
 ## Capture modes, shown in the mode carousel at the bottom of the screen.
 

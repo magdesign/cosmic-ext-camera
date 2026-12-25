@@ -1245,12 +1245,25 @@ impl AppModel {
                 };
                 let moon_icon = widget::icon::from_svg_bytes(moon_icon_bytes).symbolic(true);
 
-                cells.push(top_bar_toggle_button(
-                    moon_icon,
-                    Message::ToggleBurstMode,
-                    is_hdr_active,
-                    is_disabled,
-                ));
+                if self.hdr_blocked_by_manual_exposure() && !is_disabled {
+                    // No HDR with a manual exposure: the button is greyed
+                    // out, and a tap says why.
+                    let button = widget::button::icon(moon_icon)
+                        .extra_small()
+                        .on_press(Message::ToggleBurstMode);
+                    cells.push(
+                        widget::container(button)
+                            .style(disabled_top_bar_icon_style)
+                            .into(),
+                    );
+                } else {
+                    cells.push(top_bar_toggle_button(
+                        moon_icon,
+                        Message::ToggleBurstMode,
+                        is_hdr_active,
+                        is_disabled,
+                    ));
+                }
 
                 // 5px spacing
                 cells.push(axis_gap(5.0));

@@ -335,6 +335,8 @@ toggle-motion-on = BEWEGUNG EIN
 toggle-motion-off = BEWEGUNG AUS
 toggle-hdr-on = HDR EIN
 toggle-hdr-off = HDR AUS
+# Shown when the HDR button is tapped while the exposure is set by hand.
+toggle-hdr-manual = HDR AUS: MANUELLE BELICHTUNG
 recording-error-dismiss = Ablehnen
 no-camera-available = Keine Kamera verfügbar
 insights-v4l2-in-backend = In { $backend } verfügbar

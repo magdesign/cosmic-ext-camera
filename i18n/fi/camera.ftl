@@ -308,6 +308,8 @@ toggle-motion-on = LIIKE PÄÄLLÄ
 toggle-motion-off = LIIKE POIS
 toggle-hdr-on = HDR PÄÄLLÄ
 toggle-hdr-off = HDR POIS
+# Shown when the HDR button is tapped while the exposure is set by hand.
+toggle-hdr-manual = HDR POIS: MANUAALINEN VALOTUS
 
 # Camera translation
 tools-translate = Käännä
