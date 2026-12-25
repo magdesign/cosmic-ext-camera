@@ -603,6 +603,9 @@ impl cosmic::Application for AppModel {
             recording_bridge: Some(recording_bridge),
             camera_cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             camera_stream_restart_counter: 0,
+            camera_backgrounded: false,
+            focus_generation: 0,
+            window_unfocused: false,
             still_capture: Default::default(),
             current_frame: None,
             pending_focus_capture: None,
@@ -1071,7 +1074,7 @@ impl cosmic::Application for AppModel {
         // This applies in Virtual mode OR when --preview-source was used (any mode)
         let file_source_active = self.virtual_camera_file_source.is_some();
 
-        let camera_sub = if file_source_active {
+        let camera_sub = if file_source_active || self.camera_backgrounded {
             // No camera subscription when file source is active (file source handles preview)
             Subscription::none()
         } else {

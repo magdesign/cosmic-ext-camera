@@ -22,7 +22,27 @@ use cosmic::Application;
 use cosmic::Task;
 use tracing::{debug, info, warn};
 
+/// The camera is stopped when the window has been without focus for this
+/// long, ms. Not at once: a menu or a notification takes the focus for a
+/// moment, and a camera restart takes about a second.
+const BACKGROUND_STOP_DELAY_MS: u64 = 3000;
+
 impl AppModel {
+    /// Whether the camera has work to do while the window is in the
+    /// background: a video recording, a timelapse, a photo being taken, or
+    /// the virtual camera other applications read from.
+    fn camera_needed_in_background(&self) -> bool {
+        self.recording.is_recording()
+            || self.timelapse.is_active()
+            || self.virtual_camera.is_streaming()
+            || self.virtual_camera_file_source.is_some()
+            || self.is_capturing
+            || self.hardware_photo_id.is_some()
+            || self.burst_mode.is_active()
+            || self.long_exposure.is_some()
+            || self.motion_photo_capture.is_some()
+    }
+
     /// Fail closed for queued/synthetic user actions during drain. Keep source
     /// and accepted-job completions alive; they are not user interactions.
     fn accepts_during_shutdown(message: &Message) -> bool {
@@ -30,6 +50,7 @@ impl AppModel {
             message,
             Message::WindowClose
                 | Message::WindowFocusChanged(_)
+                | Message::BackgroundCameraStop(_)
                 | Message::CameraFrame(_)
                 | Message::Noop
                 | Message::FileSourcePreviewLoaded(..)
@@ -301,6 +322,44 @@ impl AppModel {
             Message::WindowFocusChanged(focused) => {
                 info!(focused, "WindowFocusChanged");
                 crate::backends::volume_keys::set_focused(focused && !self.pending_close);
+                self.window_unfocused = !focused;
+                self.focus_generation = self.focus_generation.wrapping_add(1);
+                if focused {
+                    if self.camera_backgrounded {
+                        info!("Window has the focus again: camera started");
+                        self.camera_backgrounded = false;
+                        self.camera_stream_restart_counter =
+                            self.camera_stream_restart_counter.wrapping_add(1);
+                    }
+                    Task::none()
+                } else {
+                    Self::delay_task(
+                        BACKGROUND_STOP_DELAY_MS,
+                        Message::BackgroundCameraStop(self.focus_generation),
+                    )
+                }
+            }
+            Message::BackgroundCameraStop(generation) => {
+                if generation != self.focus_generation
+                    || !self.window_unfocused
+                    || self.camera_backgrounded
+                    || self.pending_close
+                {
+                    return Task::none();
+                }
+                // The camera is in use: look again later.
+                if self.camera_needed_in_background() {
+                    return Self::delay_task(
+                        BACKGROUND_STOP_DELAY_MS,
+                        Message::BackgroundCameraStop(generation),
+                    );
+                }
+                info!("Window in the background: camera stopped");
+                self.camera_cancel_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.camera_cancel_flag =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.camera_backgrounded = true;
                 Task::none()
             }
             Message::DeviceOrientationChanged(orientation) => {

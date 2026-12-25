@@ -888,6 +888,14 @@ pub struct AppModel {
     pub camera_cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Counter to force camera stream restart (incremented to change subscription ID)
     pub camera_stream_restart_counter: u32,
+    /// The camera was stopped because the window is in the background
+    /// (see `BACKGROUND_STOP_DELAY_MS`); it starts again with the focus.
+    pub camera_backgrounded: bool,
+    /// Counts the focus changes: a stop that was scheduled before the
+    /// latest one is out of date.
+    pub focus_generation: u64,
+    /// The window has the focus (assumed until told otherwise)
+    pub window_unfocused: bool,
     /// Generation-owned still acquisition shared with the active backend.
     pub(crate) still_capture: std::sync::Arc<crate::backends::camera::still_capture::StillCapture>,
     /// Current camera frame
@@ -1723,6 +1731,9 @@ pub enum Message {
     FitAnimationTick,
     /// Animation tick for the zoom-reset transition
     ZoomAnimationTick,
+    /// The window has been without focus for a while: stop the camera,
+    /// unless it is needed (recording, timelapse, a photo being taken).
+    BackgroundCameraStop(u64),
     /// Wayland keyboard-focus changed for the app window. Toggles the
     /// volume-key `EVIOCGRAB` and dispatch gate so we only consume the
     /// hardware shutter buttons while the camera is in focus.
